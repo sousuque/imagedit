@@ -900,7 +900,7 @@ float curveTone(float v, float k){ float p = 0.46, x = min(v, 1.);
   return x + max(v - 1., 0.); }
 void main(){
   vec3 fr = vec3(gl_FragCoord.xy, 1.);
-  vec2 g = (uA * fr).xy;
+  vec3 g3 = uA * fr; vec2 g = g3.xy / g3.z;
   if (g.x < 0. || g.y < 0. || g.x > uFull.x || g.y > uFull.y) { o = vec4(0.); return; }
   vec2 uv = (g - uTileO) * uTileS / uSrcSize;
   vec3 c = max(texture(uSrc, uv).rgb, 0.);
@@ -1081,12 +1081,28 @@ function pooled(name, w, h, fmt) {
 function freePool() { for (const k in POOL) { delTex(POOL[k]); delete POOL[k]; } }
 
 /* ---------- 2×3 アフィン ---------- */
-const aff = (a, b, c, d, e, f) => [a, b, c, d, e, f];
-const aMul = (A, B) => [A[0] * B[0] + A[1] * B[3], A[0] * B[1] + A[1] * B[4], A[0] * B[2] + A[1] * B[5] + A[2], A[3] * B[0] + A[4] * B[3], A[3] * B[1] + A[4] * B[4], A[3] * B[2] + A[4] * B[5] + A[5]];
+/* 座標変換は 3×3（行優先）。遠近補正のため射影も扱う */
+const aff = (a, b, c, d, e, f) => [a, b, c, d, e, f, 0, 0, 1];
+const aMul = (A, B) => mMul(A, B);
 const aT = (x, y) => aff(1, 0, x, 0, 1, y);
 const aS = (x, y) => aff(x, 0, 0, 0, y === undefined ? x : y, 0);
-const aApply = (A, x, y) => [A[0] * x + A[1] * y + A[2], A[3] * x + A[4] * y + A[5]];
-const glA = A => new Float32Array([A[0], A[3], 0, A[1], A[4], 0, A[2], A[5], 1]);
+const aApply = (A, x, y) => { const w = A[6] * x + A[7] * y + A[8]; return [(A[0] * x + A[1] * y + A[2]) / w, (A[3] * x + A[4] * y + A[5]) / w]; };
+const glA = A => glM(A);
+// 4 点の対応から射影変換を求める
+function homography(src, dst) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = src[i], [u, v] = dst[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+  }
+  for (let c = 0; c < 8; c++) {
+    let p = c; for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+    for (let r = 0; r < 8; r++) { if (r === c) continue; const f = A[r][c] / A[c][c]; for (let k = c; k < 8; k++) A[r][k] -= f * A[c][k]; b[r] -= f * b[c]; }
+  }
+  const h = b.map((v, i) => v / A[i][i]); return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+}
 const glM = M => new Float32Array([M[0], M[3], M[6], M[1], M[4], M[7], M[2], M[5], M[8]]); // 行優先 3×3 → GL
 const mMul = (A, B) => { const r = []; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) r[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j]; return r; };
 const mInv = m => { const [a, b, c, d, e, f, g, h, i] = m, A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C;
@@ -1115,7 +1131,8 @@ function defaults(kind, rot) {
     vig: { amount: 0, mid: 50, round: 0, feather: 50 },
     grain: { amount: 0, size: 25, rough: 50 },
     lut: { id: null, name: "", amount: 100 },
-    geo: { rot: rot || 0, flipH: false, flipV: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: "free", portrait: false }
+    geo: { rot: rot || 0, flipH: false, flipV: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: "free", portrait: false,
+      persp: { v: 0, h: 0, asp: 0, scale: 100, quad: null } }
   };
 }
 const getP = (o, path) => path.split(".").reduce((a, k) => a[k], o);
@@ -1200,12 +1217,38 @@ function frame(geo) {
   const Rk = [aff(1, 0, 0, 0, 1, 0), aff(0, 1, 0, -1, 0, H), aff(-1, 0, W, 0, -1, H), aff(0, -1, W, 1, 0, 0)][k];
   const F = aff(geo.flipH ? -1 : 1, 0, geo.flipH ? Wo : 0, 0, geo.flipV ? -1 : 1, geo.flipV ? Ho : 0);
   const th = geo.angle * Math.PI / 180, c = Math.cos(th), s = Math.sin(th);
-  const U = aMul(aT(Wo / 2, Ho / 2), aMul(aff(c, s, 0, -s, c, 0), aT(-Wo / 2, -Ho / 2)));
+  let U = aMul(aT(Wo / 2, Ho / 2), aMul(aff(c, s, 0, -s, c, 0), aT(-Wo / 2, -Ho / 2)));
+  const Hp = perspH(geo.persp, Wo, Ho);
+  if (Hp) U = aMul(mInv(Hp), U);
   return { Wo, Ho, U, G: aMul(Rk, aMul(F, U)) };
+}
+// 遠近補正：向きをそろえた写真の座標 → 補正後の座標
+function perspH(p, Wo, Ho) {
+  if (!p || (!p.v && !p.h && !p.asp && p.scale === 100 && !p.quad)) return null;
+  const cx = Wo / 2, cy = Ho / 2, f = Math.max(Wo, Ho) * 0.9;
+  let H = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  if (p.quad) {
+    const q = p.quad.map(([x, y]) => [x * Wo, y * Ho]), d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const w = (d(q[0], q[1]) + d(q[3], q[2])) / 2, h = (d(q[0], q[3]) + d(q[1], q[2])) / 2;
+    const mx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, my = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
+    H = homography(q, [[mx - w / 2, my - h / 2], [mx + w / 2, my - h / 2], [mx + w / 2, my + h / 2], [mx - w / 2, my + h / 2]]);
+  }
+  if (p.v || p.h) {
+    const a = -p.v / 100 * 0.42, b = p.h / 100 * 0.42, ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+    const K = [f, 0, cx, 0, f, cy, 0, 0, 1];
+    const R = mMul([cb, 0, sb, 0, 1, 0, -sb, 0, cb], [1, 0, 0, 0, ca, -sa, 0, sa, ca]);
+    H = aMul(mMul(K, mMul(R, mInv(K))), H);
+  }
+  // 中心を保ち、面積がおおむね元と同じになるように拡大・縮小
+  const cn = [[0, 0], [Wo, 0], [Wo, Ho], [0, Ho]].map(([x, y]) => aApply(H, x, y));
+  let area = 0; for (let i = 0; i < 4; i++) { const [x0, y0] = cn[i], [x1, y1] = cn[(i + 1) % 4]; area += x0 * y1 - x1 * y0; }
+  const c0 = aApply(H, cx, cy), k = Math.sqrt(Wo * Ho / Math.max(Math.abs(area / 2), 1)) * (p.scale || 100) / 100, ar = Math.pow(2, (p.asp || 0) / 200);
+  return aMul(aT(cx, cy), aMul(aS(k * ar, k / ar), aMul(aT(-c0[0], -c0[1]), H)));
 }
 function cropPx(geo, fr) { const c = geo.crop; return { x: c.x * fr.Wo, y: c.y * fr.Ho, w: c.w * fr.Wo, h: c.h * fr.Ho }; }
 function cropValid(geo, r, fr) {
   fr = fr || frame(geo); const e = 0.5;
+  if (r.x < -e || r.y < -e || r.x + r.w > fr.Wo + e || r.y + r.h > fr.Ho + e) return false;
   for (const [x, y] of [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]]) {
     const q = aApply(fr.U, x, y);
     if (q[0] < -e || q[1] < -e || q[0] > fr.Wo + e || q[1] > fr.Ho + e) return false;
@@ -1460,7 +1503,9 @@ function doRender() {
   renderQueued = false;
   if (!S) return;
   const crop = UI.mode === "crop";
-  const oi = outInfo(P.geo, crop);
+  // 4 点を置いている間は、遠近・角度・切り抜きを外した元の向きで見せる
+  const geoR = UI.quad ? Object.assign({}, P.geo, { angle: 0, persp: null, crop: { x: 0, y: 0, w: 1, h: 1 } }) : P.geo;
+  const oi = outInfo(geoR, crop);
   S.oi = oi;
   const sP = S.sP, pw = Math.max(1, Math.ceil(oi.w * sP)), ph = Math.max(1, Math.ceil(oi.h * sP));
   S.proxy.key = S.proxy.key || "proxy";
@@ -1626,6 +1671,8 @@ sdef("vig.amount", "適用量", -100, 100, 1); sdef("vig.mid", "中心点", 0, 1
 sdef("grain.amount", "適用量", 0, 100, 1, v => Math.round(v) + ""); sdef("grain.size", "サイズ", 0, 100, 1, v => Math.round(v) + ""); sdef("grain.rough", "粗さ", 0, 100, 1, v => Math.round(v) + "");
 sdef("geo.angle", "角度", -45, 45, 0.1, v => sgn(v, 1) + "°");
 sdef("lut.amount", "適用量", 0, 100, 1, v => Math.round(v) + "");
+sdef("geo.persp.v", "垂直", -100, 100, 1); sdef("geo.persp.h", "水平", -100, 100, 1); sdef("geo.persp.asp", "縦横比", -100, 100, 1);
+sdef("geo.persp.scale", "拡大・縮小", 50, 150, 1, v => Math.round(v) + "");
 
 const slider = (p, cls) => { const d = SL[p], id = "s-" + p.replace(/\./g, "-");
   const sw = d.sw ? `<i class="sw" style="background:${d.sw}"></i>` : d.hue ? `<i class="sw" data-hue="${p}"></i>` : "";
@@ -1687,6 +1734,11 @@ $("#cropPanel").innerHTML = `
   <div class="chips" id="aspChips">${[["free", "自由"], ["orig", "元の比率"], ["1:1", "1:1"], ["3:2", "3:2"], ["4:3", "4:3"], ["16:9", "16:9"], ["1200:630", "1200×630"]].map(([v, l]) => `<button class="chip" type="button" data-v="${v}" aria-pressed="false">${l}</button>`).join("")}</div>
   <div class="sub"><span>傾き</span><button class="link" type="button" id="lineTool" aria-pressed="false" title="写真の上で、水平（または垂直）にしたい線をなぞる">線で補正</button></div>
   ${slider("geo.angle")}
+  <div class="sub"><span>遠近補正</span><button class="link del" type="button" id="perspReset">遠近をリセット</button></div>
+  ${slider("geo.persp.v")}${slider("geo.persp.h")}${slider("geo.persp.asp")}${slider("geo.persp.scale")}
+  <div class="row" style="gap:14px;margin-top:8px"><button class="btn" type="button" id="quadBtn">4 点で補正</button><span class="row" id="quadActs" hidden style="gap:14px"><button class="btn" type="button" id="quadApply">適用</button><button class="link" type="button" id="quadCancel">やめる</button></span></div>
+  <p class="hint" id="quadHint" hidden>写真の上の 4 つの点を、本来は長方形のもの（建物の壁や窓、紙など）の角に合わせてから「適用」を押します。</p>
+  <p class="hint" id="quadOn" hidden>4 点の補正がかかっています。<button class="link del" type="button" id="quadClear">4 点の補正を外す</button></p>
   <div class="sub"><span>回転・反転</span></div>
   <div class="row" style="gap:10px;margin-top:6px"><button class="btn" type="button" id="rotL">左に 90°</button><button class="btn" type="button" id="rotR">右に 90°</button></div>
   <div class="row" style="gap:10px;margin-top:10px"><button class="btn" type="button" id="flipH">左右反転</button><button class="btn" type="button" id="flipV">上下反転</button></div>
@@ -1713,6 +1765,7 @@ function slSync(box) {
 function setVal(p, v, commitIt) {
   const d = SL[p]; v = clamp(Math.round(v / d.step) * d.step, d.min, d.max); v = +v.toFixed(4);
   if (p === "geo.angle") { setAngle(v); return; }
+  if (p.startsWith("geo.persp.")) { setP(P, p, v); refitCrop(); $$(`.sl[data-p="${p}"]`).forEach(slSync); requestRender(); if (commitIt) commit(d.label + " " + d.fmt(v)); return; }
   setP(P, p, v); $$(`.sl[data-p="${p}"]`).forEach(slSync); markMods(); requestRender();
   if (commitIt) commit(d.label + " " + d.fmt(v));
 }
@@ -1729,6 +1782,7 @@ $$(".sl[data-p]").forEach(box => {
 function syncUI() {
   if (!P) return;
   $$(".sl[data-p]").forEach(slSync); markMods(); drawCurve(); renderHistory(); renderLuts();
+  $("#quadOn").hidden = !!UI.quad || !P.geo.persp.quad;
   $$("#aspChips .chip").forEach(c => c.setAttribute("aria-pressed", c.dataset.v === P.geo.aspect));
 }
 const GROUPS = {
@@ -2048,7 +2102,7 @@ function setMode(m, silent) {
   $("#mEdit").setAttribute("aria-pressed", m === "edit"); $("#mCrop").setAttribute("aria-pressed", m === "crop");
   $("#panels").hidden = m === "crop"; $("#cropPanel").hidden = m !== "crop";
   $("#ov").toggleAttribute("hidden", m !== "crop"); $("#cmpBtn").disabled = m === "crop";
-  if (m !== "crop") setLineTool(false);
+  if (m !== "crop") { setLineTool(false); setQuad(null); }
   syncUI(); fitView();
 }
 $("#mEdit").addEventListener("click", () => setMode("edit"));
@@ -2070,15 +2124,30 @@ function applyAspect() {
 }
 chipGroup("#aspChips", v => { P.geo.aspect = v; applyAspect(); });
 $("#swapAsp").addEventListener("click", () => { P.geo.portrait = !P.geo.portrait; if (P.geo.aspect === "free") { const g = P.geo, fr = frame(g), c = cropPx(g, fr); g.crop = maxRect(g, c.h / c.w, c.x + c.w / 2, c.y + c.h / 2); syncUI(); requestRender(); } else applyAspect(); });
+function refitCrop() {
+  const g = P.geo, fr = frame(g);
+  const plain = !g.angle && !perspH(g.persp, fr.Wo, fr.Ho) && g.aspect === "free";
+  g.crop = plain ? { x: 0, y: 0, w: 1, h: 1 } : maxRect(g, aspectValue(g) || fr.Wo / fr.Ho, fr.Wo / 2, fr.Ho / 2);
+}
 function rotate(d) {
-  const g = P.geo; g.rot = (g.rot + d + 4) % 4;
-  g.crop = { x: 0, y: 0, w: 1, h: 1 };
-  if (g.angle || g.aspect !== "free") { const fr = frame(g); g.crop = maxRect(g, aspectValue(g) || fr.Wo / fr.Ho, fr.Wo / 2, fr.Ho / 2); }
-  fitView(); requestRender();
+  const g = P.geo; g.rot = (g.rot + d + 4) % 4; g.persp.quad = null;
+  refitCrop(); syncUI(); fitView(); requestRender();
 }
 $("#rotL").addEventListener("click", () => rotate(-1)); $("#rotR").addEventListener("click", () => rotate(1));
-$("#flipH").addEventListener("click", () => { const g = P.geo; g.flipH = !g.flipH; g.angle = -g.angle; g.crop.x = 1 - g.crop.x - g.crop.w; syncUI(); requestRender(); });
-$("#flipV").addEventListener("click", () => { const g = P.geo; g.flipV = !g.flipV; g.angle = -g.angle; g.crop.y = 1 - g.crop.y - g.crop.h; syncUI(); requestRender(); });
+$("#flipH").addEventListener("click", () => { const g = P.geo; g.flipH = !g.flipH; g.angle = -g.angle; g.persp.h = -g.persp.h; g.persp.quad = null; g.crop.x = 1 - g.crop.x - g.crop.w; if (!cropValid(g, cropPx(g, frame(g)))) refitCrop(); syncUI(); requestRender(); });
+$("#flipV").addEventListener("click", () => { const g = P.geo; g.flipV = !g.flipV; g.angle = -g.angle; g.persp.v = -g.persp.v; g.persp.quad = null; g.crop.y = 1 - g.crop.y - g.crop.h; if (!cropValid(g, cropPx(g, frame(g)))) refitCrop(); syncUI(); requestRender(); });
+$("#perspReset").addEventListener("click", () => { P.geo.persp = clone(DEF.geo.persp); refitCrop(); syncUI(); requestRender(); commit("遠近をリセット"); });
+// 4 点で補正
+function setQuad(q) {
+  UI.quad = q;
+  $("#quadActs").hidden = $("#quadHint").hidden = !q; $("#quadBtn").hidden = !!q;
+  $("#quadOn").hidden = !!q || !(P && P.geo.persp.quad);
+  requestRender(); requestDraw();
+}
+$("#quadBtn").addEventListener("click", () => setQuad(clone(P.geo.persp.quad) || [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]));
+$("#quadCancel").addEventListener("click", () => setQuad(null));
+$("#quadApply").addEventListener("click", () => { P.geo.persp.quad = UI.quad; setQuad(null); refitCrop(); syncUI(); requestRender(); commit("4 点で遠近補正"); });
+$("#quadClear").addEventListener("click", () => { P.geo.persp.quad = null; setQuad(null); refitCrop(); syncUI(); requestRender(); commit("4 点の補正を外す"); });
 $("#cropReset").addEventListener("click", () => { P.geo = clone(DEF.geo); syncUI(); fitView(); requestRender(); });
 function setLineTool(on) { UI.line = on; $("#lineTool").setAttribute("aria-pressed", on); }
 $("#lineTool").addEventListener("click", () => setLineTool(!UI.line));
@@ -2087,6 +2156,12 @@ $("#lineTool").addEventListener("click", () => setLineTool(!UI.line));
 const NS = "http://www.w3.org/2000/svg";
 function drawOverlay() {
   const ov = $("#ov"); if (UI.mode !== "crop" || !S) return;
+  if (UI.quad) {
+    const fr0 = frame(P.geo), k0 = V.zoom / V.dpr, pts = UI.quad.map(([qx, qy]) => [V.panX / V.dpr + qx * fr0.Wo * k0, V.panY / V.dpr + qy * fr0.Ho * k0]);
+    ov.innerHTML = `<path class="frame" d="M${pts.map(p => p.join(" ")).join("L")}Z"/>` +
+      pts.map(([px, py], i) => `<circle class="hdl" data-q="${i}" cx="${px}" cy="${py}" r="7" style="cursor:move"/>`).join("");
+    return;
+  }
   const fr = frame(P.geo), c = cropPx(P.geo, fr), k = V.zoom / V.dpr;
   const x = V.panX / V.dpr + c.x * k, y = V.panY / V.dpr + c.y * k, w = c.w * k, h = c.h * k;
   const W = cv.width / V.dpr, Hh = cv.height / V.dpr;
@@ -2105,6 +2180,13 @@ function drawOverlay() {
     if (UI.mode !== "crop") return;
     const r = ov.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
     ov.setPointerCapture(e.pointerId);
+    if (UI.quad) {
+      const fr0 = frame(P.geo), k0 = V.zoom / V.dpr;
+      let best = -1, bd = 24;
+      UI.quad.forEach(([qx, qy], i) => { const d = Math.hypot(V.panX / V.dpr + qx * fr0.Wo * k0 - mx, V.panY / V.dpr + qy * fr0.Ho * k0 - my); if (d < bd) { bd = d; best = i; } });
+      if (best >= 0) drag = { quad: best, fr0, k0 };
+      return;
+    }
     if (UI.line) { UI.lineDraw = [mx, my, mx, my]; drag = { line: true }; drawOverlay(); return; }
     const fr = frame(P.geo), c = cropPx(P.geo, fr), k = V.zoom / V.dpr;
     const x = V.panX / V.dpr + c.x * k, y = V.panY / V.dpr + c.y * k, w = c.w * k, h = c.h * k;
@@ -2126,6 +2208,10 @@ function drawOverlay() {
       ov.style.cursor = e.target.closest("[data-h]") ? "" : "move"; return;
     }
     if (drag.line) { UI.lineDraw[2] = mx; UI.lineDraw[3] = my; drawOverlay(); return; }
+    if (drag.quad !== undefined) {
+      UI.quad[drag.quad] = [clamp((mx - V.panX / V.dpr) / (drag.fr0.Wo * drag.k0), -0.25, 1.25), clamp((my - V.panY / V.dpr) / (drag.fr0.Ho * drag.k0), -0.25, 1.25)];
+      drawOverlay(); return;
+    }
     const k = V.zoom / V.dpr, dx = (mx - drag.mx) / k, dy = (my - drag.my) / k, c0 = drag.c0, fr = drag.fr, g = P.geo;
     let n = { ...c0 };
     const a = aspectValue(g), minS = Math.max(16, Math.min(fr.Wo, fr.Ho) * 0.03);
