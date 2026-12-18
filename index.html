@@ -176,6 +176,9 @@ input[type=range]:active::-moz-range-thumb{background:var(--acc);border-color:va
 .hist-list button[aria-current]{color:var(--ink)}
 .hist-list button[aria-current] span::before{content:"";display:inline-block;width:5px;height:5px;margin:0 10px 2px 0;border-radius:999px;background:var(--acc)}
 .hist-list .fut{opacity:.5}
+.hist-list .prow{display:flex;align-items:baseline;gap:12px}
+.hist-list .prow>button:first-child{flex:1}
+.hist-list .prow .link{width:auto;padding:0;flex:none}
 
 /* Dialog */
 .in:focus-visible,.num:focus-visible{outline:0}
@@ -1617,6 +1620,15 @@ const slider = (p, cls) => { const d = SL[p], id = "s-" + p.replace(/\./g, "-");
 const acc = (id, title, en, body, open) => `<div class="acc${open ? " open" : ""}" id="acc-${id}"><h3><button class="grp" type="button" aria-expanded="${open ? "true" : "false"}" aria-controls="pn-${id}"><span>${title}</span><i class="dot" aria-hidden="true"></i><small>${en}</small><i class="ic" aria-hidden="true"></i></button></h3><div class="pn" id="pn-${id}"><div><div class="inner">${body}</div></div></div></div>`;
 
 $("#panels").innerHTML =
+  acc("preset", "プリセット", "presets",
+    `<div class="sub"><span>組み込み</span></div><div class="chips" id="presetBuiltin"></div>
+     <div class="sub"><span>保存したもの</span><span class="row"><button class="link" type="button" id="presetImport">読み込む</button><button class="link" type="button" id="presetExport">書き出す</button></span></div>
+     <ul class="hist-list" id="presetUser"></ul>
+     <div class="sub"><span>今の補正を保存</span></div>
+     <div class="row" style="gap:10px;flex-wrap:nowrap"><input class="in" id="presetName" placeholder="プリセットの名前" autocomplete="off" style="flex:1"><button class="btn" type="button" id="presetSave">保存</button></div>
+     <div class="chips" id="presetGroups" style="margin-top:10px"></div>
+     <div class="sub" style="margin-top:18px"><span>設定</span><span class="row"><button class="link" type="button" id="copySet">コピー</button><button class="link" type="button" id="pasteSet">貼り付け</button></span></div>
+     <p class="hint">プリセットに触れると、写真で効果を確かめられます。コピーした設定は、ほかの写真に貼り付けられます（切り抜きは含みません）。</p>`) +
   acc("basic", "基本補正", "basic",
     `<div class="sub"><span>ホワイトバランス</span><span class="row"><button class="link" type="button" id="pickWB" aria-pressed="false" title="写真の中の白・灰色の部分をクリック">スポイト</button><button class="link" type="button" id="asShot">撮影時</button></span></div>
      ${slider("temp")}${slider("tint")}
@@ -1716,6 +1728,92 @@ $$("[data-reset]").forEach(b => b.addEventListener("click", () => {
 }));
 $("#resetAll").addEventListener("click", () => { const geo = P.geo; P = clone(DEF); P.geo = geo; syncUI(); requestRender(); commit("すべての補正をリセット"); });
 $("#asShot").addEventListener("click", () => { P.temp = 0; P.tint = 0; syncUI(); requestRender(); commit("ホワイトバランス 撮影時"); });
+
+/* =========================================================
+   プリセット・設定のコピー
+   ========================================================= */
+const SET_GROUPS = [
+  ["basic", "基本補正", ["exposure", "contrast", "highlights", "shadows", "whites", "blacks", "texture", "clarity", "dehaze", "vibrance", "saturation"], true],
+  ["wb", "ホワイトバランス", ["temp", "tint"], false],
+  ["curve", "トーンカーブ", ["curve"], true], ["hsl", "カラーミキサー", ["hsl"], true], ["grade", "グレーディング", ["grade"], true],
+  ["detail", "ディテール", ["sharp", "nr"], false], ["fx", "効果", ["vig", "grain"], true], ["lut", "LUT", ["lut"], true]
+];
+const SET_KEYS = SET_GROUPS.flatMap(g => g[2]);
+const pick = (p, keys) => { const o = {}; for (const k of keys) if (p[k] !== undefined) o[k] = clone(p[k]); return o; };
+const LIFT = [[0, 0.07], [0.25, 0.25], [0.75, 0.77], [1, 0.95]];
+const BUILTIN = [
+  ["ナチュラル", { contrast: 10, vibrance: 15, clarity: 8 }],
+  ["鮮やか", { contrast: 20, vibrance: 35, saturation: 8, clarity: 12, dehaze: 6 }],
+  ["やわらか", { contrast: -20, highlights: -30, shadows: 25, clarity: -15, vibrance: 10 }],
+  ["フィルム", { contrast: -5, saturation: -12, curve: { m: LIFT, r: [[0, 0], [1, 1]], g: [[0, 0], [1, 1]], b: [[0, 0.03], [1, 0.97]] },
+    grade: { sh: { h: 195, s: 18, l: 0 }, mid: { h: 40, s: 0, l: 0 }, hi: { h: 38, s: 16, l: 0 }, blend: 60, balance: 0 }, grain: { amount: 22, size: 30, rough: 55 } }],
+  ["夕暮れ", { temp: 22, tint: 8, vibrance: 12, grade: { sh: { h: 260, s: 12, l: 0 }, mid: { h: 40, s: 0, l: 0 }, hi: { h: 32, s: 25, l: 0 }, blend: 50, balance: 0 }, vig: { amount: -22, mid: 45, round: 0, feather: 60 } }],
+  ["クール", { temp: -18, saturation: -5, grade: { sh: { h: 215, s: 20, l: 0 }, mid: { h: 40, s: 0, l: 0 }, hi: { h: 200, s: 6, l: 0 }, blend: 50, balance: 0 } }],
+  ["モノクロ", { saturation: -100, vibrance: 0, contrast: 18, clarity: 12 }],
+  ["モノクロ 硬調", { saturation: -100, vibrance: 0, contrast: 45, whites: 15, blacks: -20, clarity: 20, grain: { amount: 18, size: 25, rough: 60 }, vig: { amount: -15, mid: 50, round: 0, feather: 50 } }]
+];
+const loadPresets = () => { try { return JSON.parse(localStorage.getItem("imagedit-presets") || "[]"); } catch (e) { return []; } };
+const savePresets = a => localStorage.setItem("imagedit-presets", JSON.stringify(a));
+let presetBase = null;
+function applySettings(o) { for (const k of SET_KEYS) if (o[k] !== undefined) P[k] = clone(o[k]); }
+function presetEnter(o) { if (!S) return; if (!presetBase) presetBase = clone(P); P = clone(presetBase); applySettings(o); requestRender(); }
+function presetLeave() { if (!presetBase) return; P = presetBase; presetBase = null; requestRender(); }
+function presetApply(o, name) {
+  if (!S) return;
+  if (presetBase) { P = presetBase; presetBase = null; }
+  applySettings(o); syncUI(); requestRender(); commit("プリセット " + name);
+}
+function bindPreset(el, o, name) {
+  el.addEventListener("mouseenter", () => { if (matchMedia("(hover: hover)").matches) presetEnter(o); });
+  el.addEventListener("mouseleave", presetLeave);
+  el.addEventListener("click", () => presetApply(o, name));
+}
+$("#presetBuiltin").innerHTML = BUILTIN.map((b, i) => `<button class="chip" type="button" data-i="${i}">${b[0]}</button>`).join("");
+$$("#presetBuiltin .chip").forEach(c => { const b = BUILTIN[+c.dataset.i]; bindPreset(c, b[1], b[0]); });
+function renderPresets() {
+  const a = loadPresets(), ul = $("#presetUser");
+  ul.innerHTML = a.length ? a.map((p, i) => `<li class="prow"><button type="button" data-i="${i}"><span>${esc(p.name)}</span></button><button class="link del" type="button" data-del="${i}">削除</button></li>`).join("") : `<li class="hint" style="padding:6px 0">まだありません。</li>`;
+  $$("#presetUser [data-i]").forEach(b => { const p = a[+b.dataset.i]; bindPreset(b, p.p, p.name); });
+  $$("#presetUser [data-del]").forEach(d => d.addEventListener("click", e => {
+    e.stopPropagation(); presetLeave(); const arr = loadPresets(), [x] = arr.splice(+d.dataset.del, 1); savePresets(arr); renderPresets(); toast("プリセット「" + x.name + "」を削除しました");
+  }));
+}
+$("#presetGroups").innerHTML = SET_GROUPS.map(g => `<button class="chip" type="button" data-g="${g[0]}" aria-pressed="${g[3]}">${g[1]}</button>`).join("");
+$$("#presetGroups .chip").forEach(c => c.addEventListener("click", () => c.setAttribute("aria-pressed", c.getAttribute("aria-pressed") !== "true")));
+$("#presetSave").addEventListener("click", () => {
+  if (!P) return;
+  const name = $("#presetName").value.trim() || "プリセット " + (loadPresets().length + 1);
+  const keys = SET_GROUPS.filter(g => $(`#presetGroups [data-g="${g[0]}"]`).getAttribute("aria-pressed") === "true").flatMap(g => g[2]);
+  if (!keys.length) { toast("保存する項目を 1 つ以上選んでください", true); return; }
+  const a = loadPresets().filter(p => p.name !== name); a.push({ name, p: pick(P, keys) }); savePresets(a);
+  $("#presetName").value = ""; renderPresets(); toast("プリセット「" + name + "」を保存しました");
+});
+$("#presetName").addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") $("#presetSave").click(); });
+$("#presetExport").addEventListener("click", () => {
+  const a = loadPresets(); if (!a.length) { toast("保存したプリセットがありません", true); return; }
+  const blob = new Blob([JSON.stringify({ app: "imagedit", presets: a }, null, 1)], { type: "application/json" });
+  const l = document.createElement("a"); l.href = URL.createObjectURL(blob); l.download = "imagedit-presets.json"; l.click(); setTimeout(() => URL.revokeObjectURL(l.href), 30000);
+});
+$("#presetImport").addEventListener("click", () => {
+  const f = document.createElement("input"); f.type = "file"; f.accept = ".json,application/json";
+  f.onchange = async () => {
+    try {
+      const j = JSON.parse(await f.files[0].text()), list = (j.presets || []).filter(p => p && p.name && p.p);
+      if (!list.length) throw 0;
+      const a = loadPresets(); for (const p of list) { const i = a.findIndex(x => x.name === p.name); if (i >= 0) a[i] = p; else a.push(p); }
+      savePresets(a); renderPresets(); toast(list.length + " 件のプリセットを読み込みました");
+    } catch (e) { toast("プリセットのファイルとして読めませんでした", true); }
+  };
+  f.click();
+});
+function copySettings() { if (!P) return; localStorage.setItem("imagedit-clip", JSON.stringify(pick(P, SET_KEYS))); toast("設定をコピーしました"); }
+function pasteSettings() {
+  if (!P) return; let o = null; try { o = JSON.parse(localStorage.getItem("imagedit-clip")); } catch (e) { }
+  if (!o) { toast("コピーした設定がありません", true); return; }
+  applySettings(o); syncUI(); requestRender(); commit("設定を貼り付け");
+}
+$("#copySet").addEventListener("click", copySettings); $("#pasteSet").addEventListener("click", pasteSettings);
+renderPresets();
 
 /* チップ切り替え */
 function chipGroup(sel, fn) { $$(sel + " .chip").forEach(c => c.addEventListener("click", () => { $$(sel + " .chip").forEach(x => x.setAttribute("aria-pressed", x === c)); fn(c.dataset.v); })); }
