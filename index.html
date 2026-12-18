@@ -759,7 +759,7 @@ const TILE = Math.min(MAXT || 2048, isMobile ? 1536 : 2048);    // 原寸処理�
 if (GLOK) gl.bindVertexArray(gl.createVertexArray());
 
 const HDR = `#version 300 es
-precision highp float; precision highp int; precision highp usampler2D;
+precision highp float; precision highp int; precision highp usampler2D; precision highp sampler3D;
 out vec4 o;
 float lum(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 toLin(vec3 v){ return mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), step(0.04045, v)); }
@@ -857,7 +857,7 @@ void main(){
 }`,
 // 本処理
 main: `
-uniform sampler2D uSrc, uM, uLow, uCurve;
+uniform sampler2D uSrc, uM, uLow, uCurve; uniform sampler3D uLut; uniform float uLutAmt, uLutN; uniform vec3 uLutMin, uLutMax;
 uniform vec2 uSrcSize, uLowSize, uFull, uTileO; uniform float uTileS;
 uniform mat3 uA, uC, uG; uniform float uAspect;
 uniform mat3 uWB; uniform float uExpo, uAtm;
@@ -976,6 +976,11 @@ void main(){
   const float N = 1024.;
   vec3 q = s * (N - 1.) / N + 0.5 / N;
   s = vec3(texture(uCurve, vec2(q.r, 0.5)).r, texture(uCurve, vec2(q.g, 0.5)).g, texture(uCurve, vec2(q.b, 0.5)).b);
+  // LUT
+  if (uLutAmt > 0.) {
+    vec3 lq = clamp((s - uLutMin) / (uLutMax - uLutMin), 0., 1.) * (uLutN - 1.) / uLutN + 0.5 / uLutN;
+    s = mix(s, clamp(texture(uLut, lq).rgb, 0., 1.), uLutAmt);
+  }
   // 周辺光量
   if (uVig.x != 0.) {
     vec2 a = abs((uC * fr).xy);
@@ -1045,7 +1050,7 @@ function run(P, target, vp, U, T) {
   gl.viewport(vp[0], vp[1], vp[2], vp[3]);
   gl.useProgram(P.p);
   let unit = 0;
-  for (const k in T) { const i = P.u[k]; if (!i) continue; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, T[k]); gl.uniform1i(i.loc, unit++); }
+  for (const k in T) { const i = P.u[k]; if (!i) continue; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(T[k].is3D ? gl.TEXTURE_3D : gl.TEXTURE_2D, T[k]); gl.uniform1i(i.loc, unit++); }
   for (const k in U) { const i = P.u[k]; if (i) setU(i, U[k]); }
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
@@ -1109,6 +1114,7 @@ function defaults(kind, rot) {
     nr: { lum: 0, color: raw ? 25 : 0 },
     vig: { amount: 0, mid: 50, round: 0, feather: 50 },
     grain: { amount: 0, size: 25, rough: 50 },
+    lut: { id: null, name: "", amount: 100 },
     geo: { rot: rot || 0, flipH: false, flipV: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: "free", portrait: false }
   };
 }
@@ -1426,7 +1432,9 @@ function renderMain(target, vp, oi, ox, oy, sc, tile, p, opt) {
     uShR: Math.max(p.sharp.radius * tile.s, 0.5),
     uClip: opt.clip ? 1 : 0, uClipHi: COL.warn3, uClipLo: COL.acc3
   });
-  run(PR.main, target, vp, U, { uSrc: tile.D, uM: tile.M, uLow: S.low, uCurve: curveTexture(p.curve) });
+  const lut = lutFor(p.lut);
+  Object.assign(U, { uLutAmt: lut ? p.lut.amount / 100 : 0, uLutN: lut ? lut.size : 2, uLutMin: lut ? lut.min : [0, 0, 0], uLutMax: lut ? lut.max : [1, 1, 1] });
+  run(PR.main, target, vp, U, { uSrc: tile.D, uM: tile.M, uLow: S.low, uCurve: curveTexture(p.curve), uLut: lut ? lut.tex : dummyLut() });
 }
 // 出力座標の矩形を原寸で処理するためのソース範囲
 function srcBox(oi, rx, ry, rw, rh, margin) {
@@ -1617,6 +1625,7 @@ sdef("nr.lum", "輝度", 0, 100, 1, v => Math.round(v) + ""); sdef("nr.color", "
 sdef("vig.amount", "適用量", -100, 100, 1); sdef("vig.mid", "中心点", 0, 100, 1, v => Math.round(v) + ""); sdef("vig.round", "丸み", -100, 100, 1); sdef("vig.feather", "ぼかし", 0, 100, 1, v => Math.round(v) + "");
 sdef("grain.amount", "適用量", 0, 100, 1, v => Math.round(v) + ""); sdef("grain.size", "サイズ", 0, 100, 1, v => Math.round(v) + ""); sdef("grain.rough", "粗さ", 0, 100, 1, v => Math.round(v) + "");
 sdef("geo.angle", "角度", -45, 45, 0.1, v => sgn(v, 1) + "°");
+sdef("lut.amount", "適用量", 0, 100, 1, v => Math.round(v) + "");
 
 const slider = (p, cls) => { const d = SL[p], id = "s-" + p.replace(/\./g, "-");
   const sw = d.sw ? `<i class="sw" style="background:${d.sw}"></i>` : d.hue ? `<i class="sw" data-hue="${p}"></i>` : "";
@@ -1654,6 +1663,11 @@ $("#panels").innerHTML =
     ["sh", "mid", "hi"].map(k => `<div class="sub"><span>${SL[`grade.${k}.h`].grp}</span></div>${slider(`grade.${k}.h`)}${slider(`grade.${k}.s`)}${slider(`grade.${k}.l`)}`).join("") +
     `<div class="sub"><span>全体</span></div>${slider("grade.blend")}${slider("grade.balance")}
      <div class="tail"><span></span><button class="link del" type="button" data-reset="grade">グレーディングをリセット</button></div>`) +
+  acc("lut", "LUT", "look",
+    `<div class="chips" id="lutChips"></div>
+     ${slider("lut.amount")}
+     <p class="hint">.cube 形式の 3D LUT を読み込めます。トーンカーブのあとにかかります。</p>
+     <div class="tail"><button class="link" type="button" id="lutLoad">LUT を読み込む</button><button class="link del" type="button" id="lutDel">選んでいる LUT を削除</button></div>`) +
   acc("detail", "ディテール", "detail",
     `<div class="sub"><span>シャープ</span></div>${["sharp.amount", "sharp.radius", "sharp.detail", "sharp.masking"].map(k => slider(k)).join("")}
      <div class="sub"><span>ノイズ軽減</span></div>${slider("nr.lum")}${slider("nr.color")}
@@ -1714,16 +1728,16 @@ $$(".sl[data-p]").forEach(box => {
 });
 function syncUI() {
   if (!P) return;
-  $$(".sl[data-p]").forEach(slSync); markMods(); drawCurve(); renderHistory();
+  $$(".sl[data-p]").forEach(slSync); markMods(); drawCurve(); renderHistory(); renderLuts();
   $$("#aspChips .chip").forEach(c => c.setAttribute("aria-pressed", c.dataset.v === P.geo.aspect));
 }
 const GROUPS = {
   basic: ["temp", "tint", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "texture", "clarity", "dehaze", "vibrance", "saturation"],
-  curve: ["curve"], hsl: ["hsl"], grade: ["grade"], detail: ["sharp", "nr"], fx: ["vig", "grain"]
+  curve: ["curve"], hsl: ["hsl"], grade: ["grade"], detail: ["sharp", "nr"], fx: ["vig", "grain"], lut: ["lut"]
 };
 function markMods() {
   const ch = k => JSON.stringify(getP(P, k)) !== JSON.stringify(getP(DEF, k));
-  const map = { basic: "basic", curve: "curve", hsl: "mixer", grade: "grade", detail: "detail", fx: "fx" };
+  const map = { basic: "basic", curve: "curve", hsl: "mixer", grade: "grade", detail: "detail", fx: "fx", lut: "lut" };
   for (const g in GROUPS) { const b = $(`#acc-${map[g]} .grp`); if (b) b.classList.toggle("mod", GROUPS[g].some(ch)); }
 }
 $$("[data-reset]").forEach(b => b.addEventListener("click", () => {
@@ -1818,6 +1832,78 @@ function pasteSettings() {
 }
 $("#copySet").addEventListener("click", copySettings); $("#pasteSet").addEventListener("click", pasteSettings);
 renderPresets();
+
+/* =========================================================
+   LUT（.cube）
+   ========================================================= */
+const LUTS = new Map();   // id → { name, size, min, max, data, tex }
+let dummyT = null;
+function dummyLut() {
+  if (!dummyT) { dummyT = gl.createTexture(); dummyT.is3D = true; gl.bindTexture(gl.TEXTURE_3D, dummyT); gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); }
+  return dummyT;
+}
+function lutFor(l) {
+  if (!l || !l.id || !(l.amount > 0)) return null;
+  const e = LUTS.get(l.id); if (!e) return null;
+  if (!e.tex) {
+    e.tex = gl.createTexture(); e.tex.is3D = true; gl.bindTexture(gl.TEXTURE_3D, e.tex);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, e.size, e.size, e.size, 0, gl.RGB, gl.FLOAT, e.data);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_3D, k, v);
+  }
+  return e;
+}
+function parseCube(text, fname) {
+  let size = 0, title = "", min = [0, 0, 0], max = [1, 1, 1], vals = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim(); if (!line || line[0] === "#") continue;
+    const k = line.split(/\s+/);
+    if (k[0] === "TITLE") title = line.slice(5).trim().replace(/^"|"$/g, "");
+    else if (k[0] === "LUT_3D_SIZE") size = +k[1];
+    else if (k[0] === "LUT_1D_SIZE") throw new Error("1D LUT には対応していません");
+    else if (k[0] === "DOMAIN_MIN") min = k.slice(1, 4).map(Number);
+    else if (k[0] === "DOMAIN_MAX") max = k.slice(1, 4).map(Number);
+    else if (/^[-+.\deE]/.test(k[0]) && k.length >= 3) vals.push(+k[0], +k[1], +k[2]);
+  }
+  if (!(size >= 2 && size <= 256) || vals.length !== size ** 3 * 3) throw new Error("LUT の大きさが読み取れません");
+  return { name: title || fname.replace(/\.cube$/i, ""), size, min, max, data: new Float32Array(vals) };
+}
+function renderLuts() {
+  const cur = P && P.lut && P.lut.id;
+  $("#lutChips").innerHTML = `<button class="chip" type="button" data-id="" aria-pressed="${!cur}">なし</button>` +
+    [...LUTS].map(([id, e]) => `<button class="chip" type="button" data-id="${id}" aria-pressed="${cur === id}">${esc(e.name)}</button>`).join("");
+  $$("#lutChips .chip").forEach(c => c.addEventListener("click", () => {
+    if (!P) return; const id = c.dataset.id || null, e = id && LUTS.get(id);
+    P.lut = { id, name: e ? e.name : "", amount: P.lut.amount || 100 };
+    renderLuts(); syncUI(); requestRender(); commit(e ? "LUT " + e.name : "LUT なし");
+  }));
+  $("#lutDel").disabled = !cur;
+}
+$("#lutLoad").addEventListener("click", () => {
+  const f = document.createElement("input"); f.type = "file"; f.accept = ".cube"; f.multiple = true;
+  f.onchange = async () => {
+    for (const file of f.files) {
+      try {
+        const e = parseCube(await file.text(), file.name), id = "lut_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        LUTS.set(id, e); await idbPut("luts", id, { name: e.name, size: e.size, min: e.min, max: e.max, data: e.data });
+        if (P) { P.lut = { id, name: e.name, amount: 100 }; commit("LUT " + e.name); }
+        toast("LUT「" + e.name + "」を読み込みました");
+      } catch (err) { toast(file.name + "：" + err.message, true); }
+    }
+    renderLuts(); syncUI(); requestRender();
+  };
+  f.click();
+});
+$("#lutDel").addEventListener("click", async () => {
+  if (!P || !P.lut.id) return; const id = P.lut.id, e = LUTS.get(id);
+  if (e && e.tex) gl.deleteTexture(e.tex); LUTS.delete(id); await idbDel("luts", id);
+  P.lut = { id: null, name: "", amount: 100 }; renderLuts(); syncUI(); requestRender(); commit("LUT なし");
+  toast("LUT「" + (e ? e.name : "") + "」を削除しました");
+});
+async function loadLutsFromDb() {
+  const keys = await idb("luts", "readonly", s => s.getAllKeys()).catch(() => null), vals = await idb("luts", "readonly", s => s.getAll()).catch(() => null);
+  if (keys && vals) keys.forEach((k, i) => LUTS.set(k, vals[i]));
+  renderLuts(); if (S) requestRender();
+}
 
 /* チップ切り替え */
 function chipGroup(sel, fn) { $$(sel + " .chip").forEach(c => c.addEventListener("click", () => { $$(sel + " .chip").forEach(x => x.setAttribute("aria-pressed", x === c)); fn(c.dataset.v); })); }
@@ -2368,7 +2454,7 @@ document.addEventListener("visibilitychange", () => { if (document.hidden && sav
 })();
 
 /* 初期化 */
-readColors(); applyTheme();
+readColors(); applyTheme(); loadLutsFromDb();
 if (!GLOK) toast("このブラウザでは WebGL2（浮動小数点の描画）が使えないため、編集できません。", true);
 (async () => {
   const q = new URLSearchParams(location.search).get("src");
