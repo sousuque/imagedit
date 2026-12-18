@@ -650,11 +650,12 @@ function decodeRaw(buf, name) {
     const comp = T.val(rif[0x103]), dataOff = T.val(rif[0x111]);
     let meta = 0, mle = false;
     if (mnTag) {
-      let o = mnTag.off;
+      // "AOC\0"（K-5 など）は値の位置がファイル先頭から、"PENTAX "（K-1 など）はメーカーノート先頭から
+      let o = mnTag.off, mbase = 0;
       const sig = String.fromCharCode(u8[o], u8[o + 1], u8[o + 2]);
       if (sig === "AOC") { mle = u8[o + 4] === 0x49; o += 6; }
-      else if (String.fromCharCode(...u8.subarray(o, o + 7)) === "PENTAX ") { mle = u8[o + 8] === 0x49; o += 10; }
-      const M = new Tiff(buf, 0, mle);
+      else if (String.fromCharCode(...u8.subarray(o, o + 7)) === "PENTAX ") { mle = u8[o + 8] === 0x49; mbase = o; o += 10; }
+      const M = new Tiff(buf, mbase, mle);
       const mn = M.ifd(o);
       if (mn[0x200] && mn[0x200].cnt === 4) { const v = M.arr(mn[0x200]); blackC = [v[0], (v[1] + v[2]) / 2, v[3]]; }
       if (mn[0x201] && mn[0x201].cnt === 4) { const v = M.arr(mn[0x201]); wb = [v[0], (v[1] + v[2]) / 2, v[3]]; }
@@ -679,10 +680,17 @@ function decodeRaw(buf, name) {
     cropW = W; cropH = H;
     const cc = CAMS[model] && CAMS[model].crop;
     if (cc) { cropX = cc[0]; cropY = cc[1]; cropW = cc[2] || W - cropX; cropH = cc[3] || H - cropY; }
-    else { // 左端の遮光部を自動で外す
-      const bl = Math.max(...black); let x = 0;
-      for (; x < 64; x++) { let s = 0; for (let y = 0; y < H; y += 16) s += raw[y * W + x]; if (s / Math.ceil(H / 16) > bl + 40) break; }
-      cropX = x & ~1; cropW = W - cropX;
+    else { // 周囲の遮光部を自動で外す（左端は黒レベル付近、K-1 などは黒レベルより低い値で上・右にもある）
+      const bl = Math.max(...black);
+      const colM = x => { let s = 0, n = 0; for (let y = 0; y < H; y += 16) { s += raw[y * W + x]; n++; } return s / n; };
+      const rowM = y => { let s = 0, n = 0; for (let x = 0; x < W; x += 16) { s += raw[y * W + x]; n++; } return s / n; };
+      const low = v => v < bl - 64;
+      let x = 0; for (; x < 64; x++) { const m = colM(x); if (m > bl + 40 && !low(m)) break; }
+      let r = 0; for (; r < 64 && low(colM(W - 1 - r)); r++);
+      let y = 0; for (; y < 64 && low(rowM(y)); y++);
+      let b = 0; for (; b < 64 && low(rowM(H - 1 - b)); b++);
+      cropX = (x + 1) & ~1; cropY = (y + 1) & ~1;
+      cropW = (W - cropX - r) & ~1; cropH = (H - cropY - b) & ~1;
     }
     if (cropX & 1 || cropY & 1) { const q = []; for (let c = 0; c < 4; c++) { const y = (c >> 1) + cropY, x = (c & 1) + cropX; q[c] = cfa[(y & 1) * 2 + (x & 1)]; } cfa = q; black = cfa.map(c => (blackC || [0,0,0])[c]); }
   } else if (isCanon) {

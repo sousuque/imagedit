@@ -11,7 +11,7 @@ https://sousuque.github.io/imagedit/ を開き、写真を選ぶかドラッグ�
 | 形式 | 備考 |
 |---|---|
 | JPEG / PNG / WebP | ブラウザで展開 |
-| PEF（PENTAX） | K-5（確認済み）、K-1 Mark II（色の変換表のみ登録・未確認） |
+| PEF（PENTAX） | K-5（確認済み）、K-1 Mark II（確認済み） |
 | CR2（Canon） | EOS 6D（確認済み） |
 | CR3 | 未対応 |
 
