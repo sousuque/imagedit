@@ -100,6 +100,7 @@ body.editing #app{display:grid}
 .view{position:relative;flex:1;min-height:0;overflow:hidden;touch-action:none;cursor:grab}
 .view.panning{cursor:grabbing}
 .view.pick{cursor:crosshair}
+.view.spacepan,.view.spacepan .ov{cursor:grab}
 #cv{position:absolute;inset:0;width:100%;height:100%;display:block}
 .ov{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .ov .shade{fill:var(--bg);opacity:.72}
@@ -107,6 +108,11 @@ body.editing #app{display:grid}
 .ov .third{stroke:#fff;stroke-opacity:.45;stroke-width:1}
 .ov .hdl{fill:#fff;stroke:#16181d;stroke-opacity:.35;stroke-width:1}
 .ov .sline{stroke:var(--acc);stroke-width:2}
+.ov .spot{fill:none;stroke:#fff;stroke-width:1.5;filter:drop-shadow(0 0 1px rgba(0,0,0,.6))}
+.ov .spot.src{stroke-dasharray:5 4}
+.ov .spot.sel{stroke:var(--acc);stroke-width:2.5}
+.ov .spot.hov{stroke-opacity:.6;stroke-dasharray:2 4}
+.ov .link-l{stroke:#fff;stroke-opacity:.7;stroke-width:1}
 .splitlab{position:absolute;top:12px;font-size:13px;letter-spacing:.1em;color:var(--mute);pointer-events:none}
 .busy{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:14px;letter-spacing:.08em;color:var(--mute);background:var(--bg);opacity:.9;pointer-events:none}
 .side{border-left:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain;padding:0 24px 64px;min-height:0;scrollbar-width:thin}
@@ -276,7 +282,7 @@ body.editing{overflow:auto}
 </nav>
 <div class="viewer">
 <div class="tbar">
-<div class="chips" role="group" aria-label="モード"><button class="chip" type="button" id="mEdit" aria-pressed="true">補正</button><button class="chip" type="button" id="mCrop" aria-pressed="false">切り抜き</button></div>
+<div class="chips" role="group" aria-label="モード"><button class="chip" type="button" id="mEdit" aria-pressed="true">補正</button><button class="chip" type="button" id="mCrop" aria-pressed="false">切り抜き</button><button class="chip" type="button" id="mHeal" aria-pressed="false" title="スポット修復（Q）">修復</button></div>
 <div class="row">
 <button class="link show-m" type="button" id="undoM">取り消し</button>
 <button class="link show-m" type="button" id="redoM">やり直し</button>
@@ -298,6 +304,7 @@ body.editing{overflow:auto}
 <p class="exif" id="exif"></p></div>
 <div id="panels" class="accs"></div>
 <div id="cropPanel" hidden></div>
+<div id="healPanel" hidden></div>
 </aside>
 </div>
 
@@ -855,6 +862,32 @@ void main(){
   float r = yN + chN.x, b = yN + chN.y, g = (yN - W3.r * r - W3.b * b) / W3.g;
   vec3 o3 = max(vec3(r, g, b), 0.); o = vec4(o3 * o3, 1.);
 }`,
+// スポット修復（コピー元の画素を、周囲の明るさ・色の比で合わせて貼る）
+heal: `
+uniform sampler2D uSrc; uniform vec2 uSize, uTileO; uniform float uTileS; uniform int uN; uniform vec4 uSp[64], uSq[64];
+vec3 at(vec2 g){ return max(texture(uSrc, (g - uTileO) * uTileS / uSize).rgb, 0.); }
+vec3 ring(vec2 c, float r, vec2 d){ vec2 t = vec2(-d.y, d.x) * r * 0.12; vec2 q = c + d * r; return (at(q) + at(q + t) + at(q - t)) / 3.; }
+void main(){
+  vec2 p = gl_FragCoord.xy, g = uTileO + p / uTileS;
+  vec3 c = texture(uSrc, p / uSize).rgb;
+  for (int i = 0; i < 64; i++) { if (i >= uN) break;
+    vec4 d = uSp[i]; float dist = length(g - d.xy); if (dist >= d.z) continue;
+    vec4 s = uSq[i];
+    vec3 v = at(g + s.xy - d.xy);
+    if (s.z < 0.5) {
+      vec3 acc = vec3(0.); float ws = 0.;
+      for (int k = 0; k < 12; k++) {
+        vec2 dir = vec2(cos(float(k) * 0.5235988), sin(float(k) * 0.5235988));
+        vec3 lr = clamp(log2((ring(d.xy, d.z * 1.08, dir) + 1e-4) / (ring(s.xy, d.z * 1.08, dir) + 1e-4)), -4., 4.);
+        vec2 e = g - (d.xy + dir * d.z); float w = 1. / (dot(e, e) + d.z * d.z * 0.03);
+        acc += w * lr; ws += w;
+      }
+      v *= exp2(acc / ws);
+    }
+    c = mix(c, v, (1. - smoothstep(d.z * (1. - max(d.w, 0.02)), d.z, dist)) * s.w);
+  }
+  o = vec4(c, 1.);
+}`,
 // 本処理
 main: `
 uniform sampler2D uSrc, uM, uLow, uCurve; uniform sampler3D uLut; uniform float uLutAmt, uLutN; uniform vec3 uLutMin, uLutMax;
@@ -1115,7 +1148,8 @@ let S = null;            // 読み込んだ写真
 let P = null;            // 今のパラメータ
 let DEF = null;          // この写真の初期値
 let hist = [], hi = -1;  // 履歴
-const UI = { mode: "edit", clip: false, split: false, before: false, pick: false, curveCh: "m", hslProp: "h", splitX: 0.5 };
+const UI = { mode: "edit", clip: false, split: false, before: false, pick: false, curveCh: "m", hslProp: "h", splitX: 0.5,
+  spotSel: -1, spotDef: { size: 1.5, feather: 40, opacity: 100, mode: "heal" } };
 
 const ident = () => [[0, 0], [1, 1]];
 function defaults(kind, rot) {
@@ -1128,6 +1162,7 @@ function defaults(kind, rot) {
     grade: { sh: { h: 220, s: 0, l: 0 }, mid: { h: 40, s: 0, l: 0 }, hi: { h: 45, s: 0, l: 0 }, blend: 50, balance: 0 },
     sharp: { amount: raw ? 40 : 0, radius: 1, detail: 25, masking: 0 },
     nr: { lum: 0, color: raw ? 25 : 0 },
+    spots: [],
     vig: { amount: 0, mid: 50, round: 0, feather: 50 },
     grain: { amount: 0, size: 25, rough: 50 },
     lut: { id: null, name: "", amount: 100 },
@@ -1135,8 +1170,17 @@ function defaults(kind, rot) {
       persp: { v: 0, h: 0, asp: 0, scale: 100, quad: null } }
   };
 }
-const getP = (o, path) => path.split(".").reduce((a, k) => a[k], o);
-const setP = (o, path, v) => { const ks = path.split("."); const last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v; };
+// "spot." で始まるものは、選んでいるスポット（なければ次に置くスポットの設定）
+const SPOT_DEF = { size: 1.5, feather: 40, opacity: 100 };
+const spotCur = () => (P && UI.spotSel >= 0 && P.spots[UI.spotSel]) || null;
+const getP = (o, path) => {
+  if (path.startsWith("spot.")) { const k = path.slice(5); if (o === DEF) return SPOT_DEF[k]; const s = spotCur(); return s ? (k === "size" ? +(s.r * 100).toFixed(2) : s[k]) : UI.spotDef[k]; }
+  return path.split(".").reduce((a, k) => a[k], o);
+};
+const setP = (o, path, v) => {
+  if (path.startsWith("spot.")) { const k = path.slice(5), s = spotCur(); UI.spotDef[k] = v; if (s) { if (k === "size") s.r = v / 100; else s[k] = v; } return; }
+  const ks = path.split("."); const last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v;
+};
 
 /* =========================================================
    ホワイトバランス（色温度・色かぶり → Bradford 順応）
@@ -1426,25 +1470,59 @@ function buildLow() {
    処理パイプライン
    ========================================================= */
 // ソースのタイル（proxy か原寸の一部）にノイズ軽減と中くらいのぼかしをかける
-function prepTile(lin, s, pre, p) {
-  const key = [p.nr.lum, p.nr.color].join();
-  let D = lin;
+// o：タイルの原点（元画像の座標）、s：タイルの 1 画素が元画像の何画素か の逆数
+function prepTile(lin, s, pre, p, o) {
+  o = o || [0, 0];
+  let src = lin, base = lin.key;
+  const sp = p.spots || [];
+  if (sp.length) {
+    const hk = "|" + JSON.stringify(sp), Hh = pooled(pre + "H", lin.w, lin.h, "f16");
+    if (Hh.key !== base + hk) { run(PR.heal, Hh, [0, 0, lin.w, lin.h], spotUniforms(sp, lin, s, o), { uSrc: lin }); Hh.key = base + hk; }
+    src = Hh; base = Hh.key;
+  }
+  const key = "|" + [p.nr.lum, p.nr.color].join();
+  let D = src;
   if (p.nr.lum > 0 || p.nr.color > 0) {
     D = pooled(pre + "D", lin.w, lin.h, "f16");
-    if (D.key !== lin.key + key) {
-      run(PR.nr, D, [0, 0, lin.w, lin.h], { uSize: [lin.w, lin.h], uLum: p.nr.lum / 100, uCol: p.nr.color / 100, uStepL: Math.max(s, 0.5), uStepC: Math.max(2 * s, 0.75) }, { uSrc: lin });
-      D.key = lin.key + key;
+    if (D.key !== base + key) {
+      run(PR.nr, D, [0, 0, lin.w, lin.h], { uSize: [lin.w, lin.h], uLum: p.nr.lum / 100, uCol: p.nr.color / 100, uStepL: Math.max(s, 0.5), uStepC: Math.max(2 * s, 0.75) }, { uSrc: src });
+      D.key = base + key;
     }
   }
   const M = pooled(pre + "M", lin.w, lin.h, "rg16");
-  if (M.key !== lin.key + key) {
+  if (M.key !== base + key) {
     const tmp = pooled(pre + "T", lin.w, lin.h, "rg16"), sg = Math.max(6 * s, 0.7);
     run(PR.prep, M, [0, 0, lin.w, lin.h], {}, { uSrc: D });
     run(PR.blur, tmp, [0, 0, lin.w, lin.h], { uSize: [lin.w, lin.h], uDir: [1, 0], uSigma: sg }, { uSrc: M });
     run(PR.blur, M, [0, 0, lin.w, lin.h], { uSize: [lin.w, lin.h], uDir: [0, 1], uSigma: sg }, { uSrc: tmp });
-    M.key = lin.key + key;
+    M.key = base + key;
   }
   return { D, M };
+}
+const MAXSPOT = 64;
+function spotUniforms(sp, lin, s, o) {
+  const a = new Float32Array(MAXSPOT * 4), b = new Float32Array(MAXSPOT * 4), L = Math.max(S.W, S.H), n = Math.min(sp.length, MAXSPOT);
+  for (let i = 0; i < n; i++) {
+    const q = sp[i];
+    a.set([q.x * S.W, q.y * S.H, q.r * L, q.feather / 100], i * 4);
+    b.set([q.sx * S.W, q.sy * S.H, q.mode === "clone" ? 1 : 0, q.opacity / 100], i * 4);
+  }
+  return { uSize: [lin.w, lin.h], uTileO: o, uTileS: s, uN: n, uSp: a, uSq: b };
+}
+// 修復の参照先がタイルの外にあっても届くように、範囲を広げる
+function spotBox(b, sp) {
+  if (!sp || !sp.length) return b;
+  let x0 = b.x, y0 = b.y, x1 = b.x + b.w, y1 = b.y + b.h; const L = Math.max(S.W, S.H);
+  for (const q of sp) {
+    const dx = q.x * S.W, dy = q.y * S.H, r = q.r * L * 1.35 + 4;
+    if (dx + r < x0 || dx - r > x1 || dy + r < y0 || dy - r > y1) continue;
+    const sx = q.sx * S.W, sy = q.sy * S.H;
+    x0 = Math.min(x0, sx - r, dx - r); y0 = Math.min(y0, sy - r, dy - r); x1 = Math.max(x1, sx + r, dx + r); y1 = Math.max(y1, sy + r, dy + r);
+  }
+  x0 = clamp(Math.floor(x0), 0, S.W) & ~1; y0 = clamp(Math.floor(y0), 0, S.H) & ~1;
+  x1 = clamp(Math.ceil(x1), 0, S.W); y1 = clamp(Math.ceil(y1), 0, S.H);
+  if (x1 - x0 > MAXT || y1 - y0 > MAXT) return b;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 function paramUniforms(p) {
   const g = p.grade, raw = S.kind === "raw" ? 1 : 0;
@@ -1489,10 +1567,11 @@ function srcBox(oi, rx, ry, rw, rh, margin) {
 }
 const MARGIN = 40;
 function fullTile(box, pre, p) {
+  box = spotBox(box, p.spots);
   let lin = POOL[pre + "L"];
   const k = [box.x, box.y, box.w, box.h].join();
   if (!lin || lin.key !== k) { lin = linearize(box.x, box.y, box.w, box.h, pre + "L"); lin.key = k; }
-  const t = prepTile(lin, 1, pre, p);
+  const t = prepTile(lin, 1, pre, p, [box.x, box.y]);
   return { D: t.D, M: t.M, o: [box.x, box.y], s: 1 };
 }
 
@@ -1517,7 +1596,8 @@ function doRender() {
   if (UI.split || UI.before) {
     const pb = pooled("prevB", pw, ph, "u8");
     const bp = clone(DEF); bp.geo = P.geo;
-    renderMain(pb, [0, 0, pw, ph], oi, 0, 0, sP, tile, bp, {});
+    const tb = prepTile(S.proxy, sP, "b", bp);
+    renderMain(pb, [0, 0, pw, ph], oi, 0, 0, sP, { D: tb.D, M: tb.M, o: [0, 0], s: sP }, bp, {});
     mip(pb);
   }
   S.prevSc = sP;
@@ -1577,6 +1657,8 @@ function draw() {
   const sl = UI.split && S; $("#labB").hidden = $("#labA").hidden = !sl;
   if (sl) { const x = UI.splitX * cv.width / V.dpr; $("#labB").style.left = (x - 64) + "px"; $("#labA").style.left = (x + 14) + "px"; }
   if (UI.mode === "crop") drawOverlay();
+  else if (UI.mode === "heal") drawSpots();
+  else if (UI.mode === "mask" && typeof drawMaskOverlay === "function") drawMaskOverlay();
 }
 function resizeCanvas() {
   const r = $("#view").getBoundingClientRect(); V.dpr = window.devicePixelRatio || 1;
@@ -1673,6 +1755,8 @@ sdef("geo.angle", "角度", -45, 45, 0.1, v => sgn(v, 1) + "°");
 sdef("lut.amount", "適用量", 0, 100, 1, v => Math.round(v) + "");
 sdef("geo.persp.v", "垂直", -100, 100, 1); sdef("geo.persp.h", "水平", -100, 100, 1); sdef("geo.persp.asp", "縦横比", -100, 100, 1);
 sdef("geo.persp.scale", "拡大・縮小", 50, 150, 1, v => Math.round(v) + "");
+sdef("spot.size", "サイズ", 0.2, 10, 0.1, v => v.toFixed(1) + "%"); sdef("spot.feather", "ぼかし", 0, 100, 1, v => Math.round(v) + "");
+sdef("spot.opacity", "不透明度", 0, 100, 1, v => Math.round(v) + "");
 
 const slider = (p, cls) => { const d = SL[p], id = "s-" + p.replace(/\./g, "-");
   const sw = d.sw ? `<i class="sw" style="background:${d.sw}"></i>` : d.hue ? `<i class="sw" data-hue="${p}"></i>` : "";
@@ -1745,6 +1829,17 @@ $("#cropPanel").innerHTML = `
   <div class="tail" style="margin-top:28px"><button class="link del" type="button" id="cropReset">切り抜きをリセット</button><button class="btn" type="button" id="cropDone">完了</button></div>
   </div></div></div></div></div>`;
 
+$("#healPanel").innerHTML = `
+  <div class="accs"><div class="acc open"><h3><button class="grp" type="button" aria-expanded="true" tabindex="-1"><span>スポット修復</span><small>heal</small></button></h3>
+  <div class="pn"><div><div class="inner">
+  <div class="sub"><span>方法</span></div>
+  <div class="chips" id="healMode"><button class="chip" type="button" data-v="heal" aria-pressed="true">修復</button><button class="chip" type="button" data-v="clone" aria-pressed="false">コピー</button></div>
+  ${slider("spot.size")}${slider("spot.feather")}${slider("spot.opacity")}
+  <p class="hint">直したいところをクリック（タップ）すると、まわりから似た場所を選んで直します。円はドラッグで動かせます。点線の円がコピー元です。Delete キーで選んだスポットを消します。スペースキーを押しながらドラッグで表示を動かせます。</p>
+  <div class="tail"><small id="spotCount"></small><span class="row"><button class="link del" type="button" id="spotDel">選んだものを削除</button><button class="link del" type="button" id="spotClear">すべて削除</button></span></div>
+  <div class="tail" style="margin-top:24px"><span></span><button class="btn" type="button" id="healDone">完了</button></div>
+  </div></div></div></div></div>`;
+
 /* アコーディオン */
 $$("#panels .grp").forEach(b => b.addEventListener("click", () => {
   const o = b.getAttribute("aria-expanded") !== "true"; b.setAttribute("aria-expanded", o); b.closest(".acc").classList.toggle("open", o);
@@ -1783,6 +1878,8 @@ function syncUI() {
   if (!P) return;
   $$(".sl[data-p]").forEach(slSync); markMods(); drawCurve(); renderHistory(); renderLuts();
   $("#quadOn").hidden = !!UI.quad || !P.geo.persp.quad;
+  if (UI.spotSel >= P.spots.length) UI.spotSel = -1;
+  healUI();
   $$("#aspChips .chip").forEach(c => c.setAttribute("aria-pressed", c.dataset.v === P.geo.aspect));
 }
 const GROUPS = {
@@ -2094,19 +2191,26 @@ function pickWB(sx, sy) {
    切り抜き
    ========================================================= */
 let cropStart = null;
+const MODES = { edit: ["#mEdit", "#panels"], crop: ["#mCrop", "#cropPanel"], heal: ["#mHeal", "#healPanel"], mask: ["#mMask", "#maskPanel"] };
 function setMode(m, silent) {
   if (!S) return;
-  if (UI.mode === "crop" && m !== "crop" && !silent) { if (JSON.stringify(cropStart) !== JSON.stringify(P.geo)) commit("切り抜き・回転"); }
+  const prev = UI.mode;
+  if (prev === "crop" && m !== "crop" && !silent) { if (JSON.stringify(cropStart) !== JSON.stringify(P.geo)) commit("切り抜き・回転"); }
   UI.mode = m;
-  if (m === "crop") { cropStart = clone(P.geo); setPick(false); UI.split = false; $("#cmpBtn").setAttribute("aria-pressed", false); }
-  $("#mEdit").setAttribute("aria-pressed", m === "edit"); $("#mCrop").setAttribute("aria-pressed", m === "crop");
-  $("#panels").hidden = m === "crop"; $("#cropPanel").hidden = m !== "crop";
-  $("#ov").toggleAttribute("hidden", m !== "crop"); $("#cmpBtn").disabled = m === "crop";
+  if (m !== "edit") { setPick(false); UI.split = false; $("#cmpBtn").setAttribute("aria-pressed", false); }
+  if (m === "crop") cropStart = clone(P.geo);
+  for (const k in MODES) { const [chip, panel] = MODES[k], c = $(chip), pn = $(panel); if (c) c.setAttribute("aria-pressed", k === m); if (pn) pn.hidden = k !== m; }
+  $("#ov").toggleAttribute("hidden", m === "edit"); $("#cmpBtn").disabled = m !== "edit";
   if (m !== "crop") { setLineTool(false); setQuad(null); }
-  syncUI(); fitView();
+  if (m !== "heal") UI.spotSel = -1;
+  if (m !== "mask" && typeof maskLeave === "function") maskLeave();
+  $("#ov").innerHTML = "";
+  syncUI();
+  if (m === "crop" || prev === "crop") fitView(); else requestRender();
 }
 $("#mEdit").addEventListener("click", () => setMode("edit"));
 $("#mCrop").addEventListener("click", () => setMode("crop"));
+$("#mHeal").addEventListener("click", () => setMode("heal"));
 $("#cropDone").addEventListener("click", () => setMode("edit"));
 function setAngle(v) {
   const g = P.geo, fr0 = frame(g), c0 = cropPx(g, fr0);
@@ -2177,7 +2281,7 @@ function drawOverlay() {
   const ov = $("#ov");
   let drag = null;
   ov.addEventListener("pointerdown", e => {
-    if (UI.mode !== "crop") return;
+    if (UI.mode !== "crop" || UI.space || e.button === 1) return;
     const r = ov.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
     ov.setPointerCapture(e.pointerId);
     if (UI.quad) {
@@ -2257,6 +2361,129 @@ function drawOverlay() {
     drag = null;
   };
   ov.addEventListener("pointerup", end); ov.addEventListener("pointercancel", end);
+  ov.addEventListener("toolcancel", () => { drag = null; UI.lineDraw = null; });
+})();
+
+/* =========================================================
+   スポット修復
+   ========================================================= */
+// 元画像の座標 ⇔ 画面（CSS ピクセル）
+function srcMap() { const oi = outInfo(P.geo, UI.mode === "crop"), A = aMul(oi.fr.G, aT(oi.O[0], oi.O[1])); return { A, inv: mInv(A) }; }
+function toScreen(m, x, y) { const o = aApply(m.inv, x, y); return [(V.panX + o[0] * V.zoom) / V.dpr, (V.panY + o[1] * V.zoom) / V.dpr]; }
+function toSrc(m, mx, my) { return aApply(m.A, (mx * V.dpr - V.panX) / V.zoom, (my * V.dpr - V.panY) / V.zoom); }
+function healUI() {
+  const s = spotCur(), n = P ? P.spots.length : 0;
+  $("#spotCount").textContent = n ? `${n} か所` : "";
+  $("#spotDel").disabled = !s; $("#spotClear").disabled = !n;
+  const mode = s ? s.mode : UI.spotDef.mode;
+  $$("#healMode .chip").forEach(c => c.setAttribute("aria-pressed", c.dataset.v === mode));
+}
+function drawSpots() {
+  const ov = $("#ov"); if (UI.mode !== "heal" || !S) return;
+  const m = srcMap(), L = Math.max(S.W, S.H);
+  let s = "";
+  P.spots.forEach((q, i) => {
+    const [dx, dy] = toScreen(m, q.x * S.W, q.y * S.H), [sx, sy] = toScreen(m, q.sx * S.W, q.sy * S.H);
+    const e = toScreen(m, q.x * S.W + q.r * L, q.y * S.H), r = Math.max(3, Math.hypot(e[0] - dx, e[1] - dy));
+    const sel = i === UI.spotSel ? " sel" : "", dd = Math.hypot(sx - dx, sy - dy);
+    if (dd > r * 2) { const ux = (sx - dx) / dd, uy = (sy - dy) / dd; s += `<line class="link-l" x1="${dx + ux * r}" y1="${dy + uy * r}" x2="${sx - ux * r}" y2="${sy - uy * r}"/>`; }
+    s += `<circle class="spot src${sel}" cx="${sx}" cy="${sy}" r="${r}"/><circle class="spot${sel}" cx="${dx}" cy="${dy}" r="${r}"/>`;
+  });
+  if (UI.hover && !UI.hoverSpot) {
+    const g = toSrc(m, UI.hover[0], UI.hover[1]), [hx, hy] = toScreen(m, g[0], g[1]), e = toScreen(m, g[0] + UI.spotDef.size / 100 * L, g[1]);
+    s += `<circle class="spot hov" cx="${hx}" cy="${hy}" r="${Math.max(3, Math.hypot(e[0] - hx, e[1] - hy))}"/>`;
+  }
+  ov.innerHTML = s;
+}
+// まわりの様子が似ている場所をコピー元に選ぶ（プレビュー画像で比べる）
+function autoSource(x, y, r) {
+  const sP = S.sP, pr = S.proxy, cx = x * sP, cy = y * sP, rp = Math.max(r * sP, 1.5), R = rp * 4.8;
+  const x0 = clamp(Math.floor(cx - R), 0, pr.w - 1), y0 = clamp(Math.floor(cy - R), 0, pr.h - 1);
+  const x1 = clamp(Math.ceil(cx + R), x0 + 1, pr.w), y1 = clamp(Math.ceil(cy + R), y0 + 1, pr.h), w = x1 - x0, h = y1 - y0;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo(pr));
+  const d = new Float32Array(w * h * 4); gl.readPixels(x0, y0, w, h, gl.RGBA, gl.FLOAT, d);
+  const f = (px, py) => { const i = (clamp(Math.round(py) - y0, 0, h - 1) * w + clamp(Math.round(px) - x0, 0, w - 1)) * 4, Y = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2] + 1e-4;
+    return [Math.log2(Y), (d[i] - d[i + 2]) / Y * 0.3, (d[i + 1] - (d[i] + d[i + 2]) / 2) / Y * 0.3]; };
+  const ringAt = (px, py) => { const a = []; for (let k = 0; k < 24; k++) { const t = k / 24 * Math.PI * 2; a.push(f(px + Math.cos(t) * rp * 1.35, py + Math.sin(t) * rp * 1.35)); } return a; };
+  const rd = ringAt(cx, cy);
+  let best = null, bs = Infinity;
+  for (const dist of [2.4, 3.4]) for (let k = 0; k < 16; k++) {
+    const t = k / 16 * Math.PI * 2, px = cx + Math.cos(t) * rp * dist, py = cy + Math.sin(t) * rp * dist, m = rp * 1.5;
+    if (px - m < 0 || py - m < 0 || px + m > pr.w || py + m > pr.h) continue;
+    const rc = ringAt(px, py); let sc = 0;
+    for (let j = 0; j < 24; j++) for (let c = 0; c < 3; c++) sc += (rd[j][c] - rc[j][c]) ** 2;
+    // コピー元の中身がなめらかなほうを選ぶ
+    const ins = [], st = Math.max(rp / 4, 0.75);
+    for (let oy = -rp; oy <= rp; oy += st) for (let ox = -rp; ox <= rp; ox += st) if (ox * ox + oy * oy <= rp * rp) ins.push(f(px + ox, py + oy));
+    const mu = [0, 0, 0]; for (const v of ins) for (let c = 0; c < 3; c++) mu[c] += v[c] / ins.length;
+    let va = 0; for (const v of ins) for (let c = 0; c < 3; c++) va += (v[c] - mu[c]) ** 2 / ins.length;
+    let vr = 0; const mr = [0, 0, 0]; for (const v of rd) for (let c = 0; c < 3; c++) mr[c] += v[c] / 24; for (const v of rd) for (let c = 0; c < 3; c++) vr += (v[c] - mr[c]) ** 2 / 24;
+    // 中身のばらつきが、まわりのばらつきより大きいほど減点
+    sc += Math.max(0, va - vr) * 60 + va * 6 + dist * 0.05;
+    if (sc < bs) { bs = sc; best = [px / sP, py / sP]; }
+  }
+  if (!best) { const a = cx > pr.w / 2 ? -1 : 1; best = [(cx + a * rp * 2.4) / sP, cy / sP]; }
+  return best;
+}
+$$("#healMode .chip").forEach(c => c.addEventListener("click", () => {
+  UI.spotDef.mode = c.dataset.v; const s = spotCur();
+  if (s) { s.mode = c.dataset.v; requestRender(); commit("スポット " + (s.mode === "clone" ? "コピー" : "修復")); }
+  healUI();
+}));
+function spotDelete() { if (UI.spotSel < 0) return; P.spots.splice(UI.spotSel, 1); UI.spotSel = -1; syncUI(); requestRender(); commit("スポットを削除"); }
+$("#spotDel").addEventListener("click", spotDelete);
+$("#spotClear").addEventListener("click", () => { P.spots = []; UI.spotSel = -1; syncUI(); requestRender(); commit("スポットをすべて削除"); });
+$("#healDone").addEventListener("click", () => setMode("edit"));
+(function healEvents() {
+  const ov = $("#ov"); let drag = null;
+  const pos = e => { const r = ov.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const hit = (mx, my) => {
+    const m = srcMap(), L = Math.max(S.W, S.H);
+    for (let i = P.spots.length - 1; i >= 0; i--) {
+      const q = P.spots[i];
+      for (const which of ["d", "s"]) {
+        const [cx, cy] = toScreen(m, (which === "d" ? q.x : q.sx) * S.W, (which === "d" ? q.y : q.sy) * S.H), e = toScreen(m, q.x * S.W + q.r * L, q.y * S.H);
+        if (Math.hypot(mx - cx, my - cy) <= Math.max(10, Math.hypot(e[0] - toScreen(m, q.x * S.W, q.y * S.H)[0], e[1] - toScreen(m, q.x * S.W, q.y * S.H)[1]))) return { i, which };
+      }
+    }
+    return null;
+  };
+  ov.addEventListener("pointerdown", e => {
+    if (UI.mode !== "heal" || UI.space || e.button !== 0) return;
+    const [mx, my] = pos(e); ov.setPointerCapture(e.pointerId);
+    const h = hit(mx, my);
+    if (h) { UI.spotSel = h.i; const q = P.spots[h.i]; drag = { ...h, mx, my, x: q.x, y: q.y, sx: q.sx, sy: q.sy, moved: false }; syncUI(); drawSpots(); }
+    else drag = { create: true, mx, my, moved: false };
+  });
+  ov.addEventListener("pointermove", e => {
+    if (UI.mode !== "heal") return;
+    const [mx, my] = pos(e);
+    if (!drag) { UI.hover = e.pointerType === "mouse" ? [mx, my] : null; UI.hoverSpot = !!hit(mx, my); drawSpots(); return; }
+    if (Math.hypot(mx - drag.mx, my - drag.my) > 5) drag.moved = true;
+    if (drag.create || !drag.moved) return;
+    const m = srcMap(), a = toSrc(m, drag.mx, drag.my), b = toSrc(m, mx, my), dx = (b[0] - a[0]) / S.W, dy = (b[1] - a[1]) / S.H, q = P.spots[drag.i];
+    if (drag.which === "d") { q.x = clamp(drag.x + dx, 0, 1); q.y = clamp(drag.y + dy, 0, 1); }
+    else { q.sx = clamp(drag.sx + dx, 0, 1); q.sy = clamp(drag.sy + dy, 0, 1); }
+    requestRender();
+  });
+  const end = () => {
+    if (!drag) return;
+    if (drag.create && !drag.moved) {
+      const m = srcMap(), g = toSrc(m, drag.mx, drag.my);
+      if (g[0] >= 0 && g[1] >= 0 && g[0] <= S.W && g[1] <= S.H) {
+        if (P.spots.length >= MAXSPOT) toast(`スポットは ${MAXSPOT} か所までです`, true);
+        else {
+          const d = UI.spotDef, r = d.size / 100, [sx, sy] = autoSource(g[0], g[1], r * Math.max(S.W, S.H));
+          P.spots.push({ x: g[0] / S.W, y: g[1] / S.H, r, sx: sx / S.W, sy: sy / S.H, mode: d.mode, feather: d.feather, opacity: d.opacity });
+          UI.spotSel = P.spots.length - 1; syncUI(); requestRender(); commit("スポット修復");
+        }
+      }
+    } else if (drag.moved) commit("スポットを移動");
+    drag = null; drawSpots();
+  };
+  ov.addEventListener("pointerup", end); ov.addEventListener("pointercancel", () => { drag = null; });
+  ov.addEventListener("toolcancel", () => { drag = null; });
+  ov.addEventListener("pointerleave", () => { UI.hover = null; if (UI.mode === "heal") drawSpots(); });
 })();
 
 /* =========================================================
@@ -2266,15 +2493,25 @@ function drawOverlay() {
   const view = $("#view"), pts = new Map();
   let pan = null, pinch = null, lp = 0;
   const dev = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * V.dpr, (e.clientY - r.top) * V.dpr]; };
+  const startPinch = () => {
+    const [a, b] = [...pts.values()];
+    pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, z: V.zoom, cx: (a[0] + b[0]) / 2, cy: (a[1] + b[1]) / 2, px: V.panX, py: V.panY };
+    pan = null; clearTimeout(lp);
+  };
   view.addEventListener("pointerdown", e => {
-    if (!S || UI.mode === "crop" && e.target !== cv) return;
-    const [x, y] = dev(e);
+    if (!S) return;
+    const [x, y] = dev(e), force = UI.space || e.button === 1;
+    // 切り抜き・修復・マスクでは、1 本目の指（マウス）は道具に渡す。2 本目の指でズーム・移動
+    if (UI.mode !== "edit" && !force) {
+      if (e.pointerType !== "touch") return;
+      pts.set(e.pointerId, [x, y]);
+      if (pts.size === 2) { $("#ov").dispatchEvent(new Event("toolcancel")); startPinch(); }
+      return;
+    }
     if (UI.pick && e.button === 0) { pickWB(x, y); return; }
     if (UI.split && e.button === 0 && Math.abs(x - UI.splitX * cv.width) < 14 * V.dpr) { view.setPointerCapture(e.pointerId); pan = { split: true }; return; }
     pts.set(e.pointerId, [x, y]); view.setPointerCapture(e.pointerId);
-    if (pts.size === 2) {
-      const [a, b] = [...pts.values()]; pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), z: V.zoom, cx: (a[0] + b[0]) / 2, cy: (a[1] + b[1]) / 2 }; pan = null; clearTimeout(lp); return;
-    }
+    if (pts.size === 2) { startPinch(); return; }
     pan = { x, y, px: V.panX, py: V.panY, moved: false };
     view.classList.add("panning");
     if (e.pointerType === "touch") lp = setTimeout(() => { if (pan && !pan.moved) { UI.before = true; pan.before = true; requestRender(); } }, 450);
@@ -2285,12 +2522,14 @@ function drawOverlay() {
     if (pan && pan.split) { UI.splitX = clamp(x / cv.width, 0.02, 0.98); requestDraw(); return; }
     if (pts.has(e.pointerId)) pts.set(e.pointerId, [x, y]);
     if (pinch && pts.size === 2) {
-      const [a, b] = [...pts.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]);
-      zoomAt(pinch.z * d / pinch.d, pinch.cx, pinch.cy); return;
+      const [a, b] = [...pts.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]), cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2;
+      const oi = outInfo(P.geo, UI.mode === "crop"), fitZ = Math.min(cv.width / oi.w, cv.height / oi.h);
+      const z = clamp(pinch.z * d / pinch.d, Math.min(fitZ * 0.5, 0.05), 16), ox = (pinch.cx - pinch.px) / pinch.z, oy = (pinch.cy - pinch.py) / pinch.z;
+      V.zoom = z; V.panX = cx - ox * z; V.panY = cy - oy * z; V.fit = false; clampPan(); requestDraw();
+      clearTimeout(view.dt); view.dt = setTimeout(requestRender, 90); return;
     }
     if (pan && !pan.before) {
       if (Math.hypot(x - pan.x, y - pan.y) > 4 * V.dpr) { pan.moved = true; clearTimeout(lp); }
-      if (UI.mode === "crop") return;
       V.panX = pan.px + x - pan.x; V.panY = pan.py + y - pan.y; V.fit = false; clampPan(); requestDraw();
       clearTimeout(view.dt); view.dt = setTimeout(requestRender, 90);
     }
@@ -2307,7 +2546,7 @@ function drawOverlay() {
     const [x, y] = dev(e), f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0018));
     zoomAt(V.zoom * f, x, y);
   }, { passive: false });
-  view.addEventListener("dblclick", e => { if (!S || UI.mode === "crop" || UI.pick) return; const [x, y] = dev(e); toggleZoom(x, y); });
+  view.addEventListener("dblclick", e => { if (!S || UI.mode !== "edit" || UI.pick) return; const [x, y] = dev(e); toggleZoom(x, y); });
   view.addEventListener("contextmenu", e => e.preventDefault());
 })();
 function toggleZoom(x, y) {
@@ -2335,10 +2574,16 @@ addEventListener("keydown", e => {
   else if (k === "z") toggleZoom();
   else if (k === "j") setClip(!UI.clip);
   else if (k === "r" || k === "c") setMode(UI.mode === "crop" ? "edit" : "crop");
-  else if (k === "escape") { if (UI.pick) setPick(false); else if (UI.mode === "crop") { P.geo = cropStart; setMode("edit", true); requestRender(); } }
+  else if (k === "q") setMode(UI.mode === "heal" ? "edit" : "heal");
+  else if (k === " ") { e.preventDefault(); if (!UI.space) { UI.space = true; $("#view").classList.add("spacepan"); } }
+  else if ((k === "delete" || k === "backspace") && UI.mode === "heal") { e.preventDefault(); spotDelete(); }
+  else if (k === "escape") { if (UI.pick) setPick(false); else if (UI.quad) setQuad(null); else if (UI.mode === "crop") { P.geo = cropStart; setMode("edit", true); requestRender(); } else if (UI.mode !== "edit") setMode("edit"); }
   else if (k === "enter" && UI.mode === "crop") setMode("edit");
 });
-addEventListener("keyup", e => { if (e.key === "\\" && UI.before) { UI.before = false; requestRender(); } });
+addEventListener("keyup", e => {
+  if (e.key === "\\" && UI.before) { UI.before = false; requestRender(); }
+  if (e.key === " ") { UI.space = false; $("#view").classList.remove("spacepan"); }
+});
 
 /* =========================================================
    書き出し
