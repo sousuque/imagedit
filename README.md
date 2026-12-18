@@ -4,7 +4,7 @@
 
 ## 使い方
 
-`index.html` をブラウザ（Chrome / Edge / Android の Chrome）で開き、写真を選ぶかドラッグ＆ドロップする。WebGL2 が必要。
+https://sousuque.github.io/imagedit/ を開き、写真を選ぶかドラッグ＆ドロップする（Chrome / Edge / Android の Chrome）。WebGL2 が必要。`index.html` を直接ブラウザで開いても動く。
 
 ## 対応形式
 
