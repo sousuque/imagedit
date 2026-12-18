@@ -232,6 +232,9 @@ body.editing{overflow:auto}
 <div class="row"><button class="btn pri" type="button" data-open>写真を選ぶ</button></div>
 <p class="hint">この枠に写真をドラッグ＆ドロップするか、Ctrl + V で貼り付けても開けます。</p>
 </div>
+<ul class="rows" id="resume" hidden style="margin-top:32px">
+<li><span><span id="resumeName"></span><small style="display:block;text-align:left" id="resumeMeta"></small></span><span class="row"><button class="link del" type="button" id="resumeDel">消す</button><button class="btn" type="button" id="resumeBtn">続きから編集</button></span></li>
+</ul>
 </div></section>
 <section class="sec"><h2>Formats</h2><div>
 <ul class="rows">
@@ -1268,6 +1271,7 @@ async function openFile(file) {
     src.name = file.name || "image";
     src.mime = file.type;
     await loadSource(src);
+    await restoreEdits(file);
   } catch (err) {
     console.error(err);
     setBusy(null);
@@ -1829,12 +1833,12 @@ function commit(label) {
   if (last && JSON.stringify(last.p) === JSON.stringify(P)) return;
   hist = hist.slice(0, hi + 1); hist.push({ label, p: clone(P) });
   if (hist.length > 300) hist.shift();
-  hi = hist.length - 1; renderHistory();
+  hi = hist.length - 1; renderHistory(); scheduleSave();
 }
 function goHistory(i) {
   if (i < 0 || i >= hist.length) return;
   const geoBefore = JSON.stringify(P.geo);
-  hi = i; P = clone(hist[i].p); syncUI();
+  hi = i; P = clone(hist[i].p); syncUI(); scheduleSave();
   if (JSON.stringify(P.geo) !== geoBefore) fitView();
   requestRender();
 }
@@ -2305,7 +2309,63 @@ addEventListener("paste", e => {
   const it = [...(e.clipboardData || {}).items || []].find(i => i.kind === "file");
   if (it) { e.preventDefault(); openFile(it.getAsFile()); }
 });
-addEventListener("beforeunload", e => { if (S && hi > 0) { e.preventDefault(); e.returnValue = ""; } });
+/* =========================================================
+   自動保存（IndexedDB）
+   ・kv/file：最後に開いた写真そのもの（続きから編集用）
+   ・edits/<写真のキー>：写真ごとの履歴（同じ写真を開くと復元）
+   ========================================================= */
+const dbp = new Promise((res, rej) => {
+  if (!window.indexedDB) return rej(new Error("no idb"));
+  const r = indexedDB.open("imagedit", 1);
+  r.onupgradeneeded = () => { const d = r.result; for (const s of ["kv", "edits", "luts"]) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s); };
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+dbp.catch(() => { });
+async function idb(store, mode, fn) {
+  const d = await dbp;
+  return new Promise((res, rej) => { const t = d.transaction(store, mode), r = fn(t.objectStore(store)); t.oncomplete = () => res(r && r.result); t.onerror = t.onabort = () => rej(t.error); });
+}
+const idbGet = (s, k) => idb(s, "readonly", st => st.get(k)).catch(() => null);
+const idbPut = (s, k, v) => idb(s, "readwrite", st => st.put(v, k)).catch(e => console.warn(e));
+const idbDel = (s, k) => idb(s, "readwrite", st => st.delete(k)).catch(() => { });
+const fileKey = f => [f.name, f.size, f.lastModified].join(":");
+// 古い保存データに新しい項目を足す
+function upgrade(p) { const o = Object.assign(clone(DEF), p); o.geo = Object.assign(clone(DEF.geo), p.geo || {}); return o; }
+async function restoreEdits(file) {
+  if (!S) return;
+  S.key = fileKey(file);
+  const rec = await idbGet("edits", S.key);
+  if (rec && rec.hist && rec.hist.length > 1) {
+    hist = rec.hist.map(h => ({ label: h.label, p: upgrade(h.p) })); hi = clamp(rec.hi, 0, hist.length - 1);
+    P = clone(hist[hi].p); syncUI(); fitView(); requestRender();
+    toast("前回の補正を復元しました");
+  }
+  idbPut("kv", "file", { file, key: S.key, name: S.name, t: Date.now() });
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
+}
+let saveTimer = 0;
+function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 600); }
+async function saveNow() {
+  clearTimeout(saveTimer);
+  if (!S || !S.key) return;
+  const from = Math.max(0, hist.length - 60);
+  await idbPut("edits", S.key, { name: S.name, t: Date.now(), hi: hi - from, hist: hist.slice(from) });
+  // 古い写真の記録は 100 件まで
+  const idx = ((await idbGet("kv", "editKeys")) || []).filter(k => k !== S.key); idx.push(S.key);
+  while (idx.length > 100) idbDel("edits", idx.shift());
+  idbPut("kv", "editKeys", idx);
+}
+addEventListener("pagehide", () => { if (saveTimer) saveNow(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden && saveTimer) saveNow(); });
+(async () => {
+  const rec = await idbGet("kv", "file");
+  if (!rec || !rec.file) return;
+  $("#resume").hidden = false; $("#resumeName").textContent = rec.name;
+  const d = new Date(rec.t);
+  $("#resumeMeta").textContent = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")} に開いた写真`;
+  $("#resumeBtn").onclick = () => openFile(rec.file);
+  $("#resumeDel").onclick = async () => { await idbDel("kv", "file"); await idbDel("edits", rec.key); $("#resume").hidden = true; toast("前回の写真と補正を消しました"); };
+})();
 
 /* 初期化 */
 readColors(); applyTheme();
