@@ -194,6 +194,19 @@ dialog::backdrop{background:var(--bg);opacity:.72}
 dialog h2{font-size:15px;font-weight:500;letter-spacing:.12em;margin-bottom:22px;display:flex;justify-content:space-between;align-items:baseline}
 dialog .chips{margin:6px 0 0}
 dialog .acts{display:flex;justify-content:flex-end;gap:12px;margin-top:28px}
+dialog.confirm{width:min(420px,calc(100% - 32px))}
+dialog.confirm p{font-size:15px;letter-spacing:.06em}
+.btn.warn{border-color:var(--warn);color:var(--warn)}
+.btn.warn:hover{background:var(--warn);color:var(--bg)}
+/* 最近編集した写真 */
+.rlist{list-style:none;padding:0}
+.rrow{display:grid;grid-template-columns:96px 1fr auto;gap:20px;align-items:center;padding-block:14px;border-top:1px solid var(--line)}
+.rthumb{display:block;width:96px;aspect-ratio:3/2;overflow:hidden;background:var(--ph)}
+.rthumb img{display:block;width:100%;height:100%;object-fit:cover;transition:opacity .3s}
+.rthumb:hover img{opacity:.85}
+.rmeta{min-width:0}
+.rname{display:block;font-size:clamp(17px,2vw,20px);overflow-wrap:anywhere;line-height:1.6}
+.rrow .row{flex-wrap:nowrap;gap:16px}
 .wm-sl{grid-template-columns:96px 1fr 50px}
 .wmprev{display:block;width:100%;height:auto;margin-top:14px;border:1px solid var(--line);background:var(--ph)}
 #bList li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;font-size:14px}
@@ -215,6 +228,9 @@ dialog{overflow-y:auto}
 .rows li small{text-align:left}
 .rows.keys li{flex-direction:row}
 .drop{padding:32px 20px}
+.rrow{grid-template-columns:72px 1fr;gap:14px}
+.rthumb{width:72px}
+.rrow>.row{grid-column:1/-1;justify-content:flex-end}
 body.editing{overflow:auto}
 #app{grid-template-columns:1fr;grid-template-rows:auto auto auto;height:auto}
 .atop{position:sticky;top:0;z-index:10;padding:10px 16px}
@@ -249,9 +265,10 @@ body.editing{overflow:auto}
 <p class="hint">この枠に写真をドラッグ＆ドロップするか、Ctrl + V で貼り付けても開けます。</p>
 </div>
 <p class="hint" style="margin-top:14px">編集した写真をあとでまとめて出すときは <button class="link" type="button" id="startBatch">まとめて書き出し</button></p>
-<ul class="rows" id="resume" hidden style="margin-top:32px">
-<li><span><span id="resumeName"></span><small style="display:block;text-align:left" id="resumeMeta"></small></span><span class="row"><button class="link del" type="button" id="resumeDel">消す</button><button class="btn" type="button" id="resumeBtn">続きから編集</button></span></li>
-</ul>
+<div class="accs" id="recent" hidden style="margin-top:32px">
+<div class="acc" id="recentAcc"><h3><button class="grp" type="button" aria-expanded="false" aria-controls="recentPn"><span>最近編集した写真</span><small id="recentCount"></small><i class="ic" aria-hidden="true"></i></button></h3>
+<div class="pn" id="recentPn"><div><ul class="rlist" id="recentList"></ul></div></div></div>
+</div>
 </div></section>
 <section class="sec"><h2>Formats</h2><div>
 <ul class="rows">
@@ -351,6 +368,14 @@ body.editing{overflow:auto}
 </div></div>
 <p class="prog" id="exProg" role="status"></p>
 <div class="acts"><button class="btn" type="button" id="exCancel">キャンセル</button><button class="btn pri" type="submit" id="exGo">書き出す</button></div>
+</form>
+</dialog>
+
+<dialog id="confirmDlg" class="confirm">
+<form method="dialog">
+<h2 id="cfTitle"></h2>
+<p id="cfMsg"></p>
+<div class="acts"><button class="btn" value="cancel" id="cfCancel">キャンセル</button><button class="btn warn" value="ok" id="cfOk">OK</button></div>
 </form>
 </dialog>
 
@@ -3316,13 +3341,15 @@ addEventListener("paste", e => {
 });
 /* =========================================================
    自動保存（IndexedDB）
-   ・kv/file：最後に開いた写真そのもの（続きから編集用）
+   ・files/<写真のキー>：写真そのもの（最近の 10 枚。続きから編集用）
+   ・kv/recent：最近の写真の一覧（名前・日時・見本画像）
    ・edits/<写真のキー>：写真ごとの履歴（同じ写真を開くと復元）
    ========================================================= */
+const RECENT_MAX = 10;
 const dbp = new Promise((res, rej) => {
   if (!window.indexedDB) return rej(new Error("no idb"));
-  const r = indexedDB.open("imagedit", 1);
-  r.onupgradeneeded = () => { const d = r.result; for (const s of ["kv", "edits", "luts"]) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s); };
+  const r = indexedDB.open("imagedit", 2);
+  r.onupgradeneeded = () => { const d = r.result; for (const s of ["kv", "edits", "luts", "files"]) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s); };
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
 });
 dbp.catch(() => { });
@@ -3345,8 +3372,39 @@ async function restoreEdits(file) {
     P = clone(hist[hi].p); syncUI(); fitView(); requestRender();
     toast("前回の補正を復元しました");
   }
-  idbPut("kv", "file", { file, key: S.key, name: S.name, t: Date.now() });
+  const key = S.key, name = S.name;
+  await recentUpdate(async list => {
+    const old = list.find(r => r.key === key);
+    if (!old) await idbPut("files", key, file);
+    list = list.filter(r => r.key !== key);
+    list.unshift({ key, name, t: Date.now(), thumb: old ? old.thumb : null });
+    for (const d of list.splice(RECENT_MAX)) idbDel("files", d.key);
+    return list;
+  });
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
+  setTimeout(() => { if (S && S.key === key) saveThumb(key); }, 800);
+}
+// 最近の写真の一覧は読み書きが重ならないよう 1 つずつ
+let recentQ = Promise.resolve();
+function recentUpdate(fn) {
+  recentQ = recentQ.then(async () => { const list = (await idbGet("kv", "recent")) || []; await idbPut("kv", "recent", await fn(list)); }).catch(e => console.warn(e));
+  return recentQ;
+}
+// 見本画像：今のプレビューを長辺 240px の JPEG に
+async function makeThumb() {
+  const src = POOL.prev; if (!src || UI.mode === "crop") return null;
+  const sc = Math.min(1, 240 / Math.max(src.w, src.h)), w = Math.max(1, Math.round(src.w * sc)), h = Math.max(1, Math.round(src.h * sc));
+  const t = pooled("thumb", w, h, "u8"); down(src, t, [0, 0, w, h], src.w / w, [0, 0], [0, 0]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo(t)); const px = new Uint8ClampedArray(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const c = document.createElement("canvas"); c.width = w; c.height = h; c.getContext("2d").putImageData(new ImageData(px, w, h), 0, 0);
+  return new Promise(r => c.toBlob(r, "image/jpeg", 0.8));
+}
+async function saveThumb(key, tries) {
+  if (!S || S.key !== key) return;
+  // プレビューがまだ描けていなければ少し待つ
+  if (!POOL.prev || renderQueued) { if ((tries || 0) < 10) setTimeout(() => saveThumb(key, (tries || 0) + 1), 500); return; }
+  const thumb = await makeThumb(); if (!thumb) return;
+  await recentUpdate(list => { const e = list.find(r => r.key === key); if (e) { e.thumb = thumb; e.t = Date.now(); list = [e, ...list.filter(r => r !== e)]; } return list; });
 }
 let saveTimer = 0;
 function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveNow, 600); }
@@ -3359,17 +3417,64 @@ async function saveNow() {
   const idx = ((await idbGet("kv", "editKeys")) || []).filter(k => k !== S.key); idx.push(S.key);
   while (idx.length > 100) idbDel("edits", idx.shift());
   idbPut("kv", "editKeys", idx);
+  saveThumb(S.key);
 }
 addEventListener("pagehide", () => { if (saveTimer) saveNow(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden && saveTimer) saveNow(); });
+/* ---------- 最近編集した写真（スタート画面） ---------- */
+const fmtDate = t => { const d = new Date(t), p = n => String(n).padStart(2, "0"); return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+let recentUrls = [];
+async function renderRecent() {
+  await recentQ;
+  const list = (await idbGet("kv", "recent")) || [];
+  recentUrls.forEach(u => URL.revokeObjectURL(u)); recentUrls = [];
+  $("#recent").hidden = !list.length;
+  $("#recentCount").textContent = list.length + " / " + RECENT_MAX + " 枚";
+  $("#recentList").innerHTML = list.map((r, i) => {
+    const u = r.thumb ? URL.createObjectURL(r.thumb) : ""; if (u) recentUrls.push(u);
+    return `<li class="rrow"><button class="rthumb" type="button" data-rk="${i}" aria-label="${esc(r.name)}を開く">${u ? `<img src="${u}" alt="">` : ""}</button>
+      <div class="rmeta"><span class="rname">${esc(r.name)}</span><small>${fmtDate(r.t)} に編集</small></div>
+      <span class="row"><button class="link del" type="button" data-rdel="${i}">削除</button><button class="btn" type="button" data-rk="${i}">続きから編集</button></span></li>`;
+  }).join("");
+  $$("#recentList [data-rk]").forEach(b => b.addEventListener("click", async () => {
+    const r = list[+b.dataset.rk], file = await idbGet("files", r.key);
+    if (!file) { toast("写真が見つかりませんでした。一覧から外します。", true); await recentRemove(r.key, false); return; }
+    openFile(file);
+  }));
+  $$("#recentList [data-rdel]").forEach(b => b.addEventListener("click", async () => {
+    const r = list[+b.dataset.rdel];
+    const ok = await confirmBox("履歴から削除", `「${r.name}」を最近の写真から削除しますか？ この端末に保存した写真と補正の記録も消えます。元のファイルは消えません。`, "削除する");
+    if (!ok) return;
+    await recentRemove(r.key, true);
+    toast("「" + r.name + "」を削除しました");
+  }));
+}
+async function recentRemove(key, withEdits) {
+  await recentUpdate(list => list.filter(r => r.key !== key));
+  await idbDel("files", key);
+  if (withEdits) { await idbDel("edits", key); const idx = ((await idbGet("kv", "editKeys")) || []).filter(k => k !== key); await idbPut("kv", "editKeys", idx); }
+  renderRecent();
+}
+$("#recentAcc .grp").addEventListener("click", e => {
+  const b = e.currentTarget, o = b.getAttribute("aria-expanded") !== "true";
+  b.setAttribute("aria-expanded", o); $("#recentAcc").classList.toggle("open", o);
+});
+// 確認の小窓（OK なら true）
+function confirmBox(title, msg, okLabel) {
+  const d = $("#confirmDlg");
+  $("#cfTitle").textContent = title; $("#cfMsg").textContent = msg; $("#cfOk").textContent = okLabel || "OK";
+  d.returnValue = ""; d.showModal(); $("#cfCancel").focus();
+  return new Promise(res => d.addEventListener("close", () => res(d.returnValue === "ok"), { once: true }));
+}
 (async () => {
-  const rec = await idbGet("kv", "file");
-  if (!rec || !rec.file) return;
-  $("#resume").hidden = false; $("#resumeName").textContent = rec.name;
-  const d = new Date(rec.t);
-  $("#resumeMeta").textContent = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")} に開いた写真`;
-  $("#resumeBtn").onclick = () => openFile(rec.file);
-  $("#resumeDel").onclick = async () => { await idbDel("kv", "file"); await idbDel("edits", rec.key); $("#resume").hidden = true; toast("前回の写真と補正を消しました"); };
+  // 前の版の「最後の 1 枚」を一覧に移す
+  const old = await idbGet("kv", "file");
+  if (old && old.file) {
+    await idbPut("files", old.key, old.file);
+    await recentUpdate(list => list.some(r => r.key === old.key) ? list : [{ key: old.key, name: old.name, t: old.t, thumb: null }, ...list].slice(0, RECENT_MAX));
+    await idbDel("kv", "file");
+  }
+  renderRecent();
 })();
 
 /* 初期化 */
