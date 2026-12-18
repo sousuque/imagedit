@@ -213,7 +213,9 @@ body.editing{overflow:auto}
 .atop .fname{display:none}
 .viewer{position:sticky;top:59px;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
 .view{height:48svh;flex:none}
-.tbar{padding:6px 16px;min-height:44px;gap:10px}
+.tbar{padding:6px 16px;min-height:44px;gap:14px;overflow-x:auto;scrollbar-width:none;justify-content:flex-start}
+.tbar::-webkit-scrollbar{display:none}
+.tbar>*{flex:none}
 .tbar .chips{flex-wrap:nowrap;gap:6px}
 .tbar .chip{padding:3px 12px}
 .tbar .row{gap:14px;flex-wrap:nowrap}
@@ -257,6 +259,10 @@ body.editing{overflow:auto}
 <li><span>写真を開く</span><kbd>Ctrl + O</kbd></li>
 <li><span>取り消し／やり直し</span><kbd>Ctrl + Z ／ Ctrl + Shift + Z</kbd></li>
 <li><span>切り抜き</span><kbd>R</kbd></li>
+<li><span>スポット修復</span><kbd>Q</kbd></li>
+<li><span>マスク／マスクの表示</span><kbd>M ／ O</kbd></li>
+<li><span>表示を動かす（道具を使っている間）</span><kbd>スペース + ドラッグ</kbd></li>
+<li><span>選んだスポット・マスクを削除</span><kbd>Delete</kbd></li>
 <li><span>補正前を見る（押している間）</span><kbd>\</kbd></li>
 <li><span>左右に並べて比較</span><kbd>Y</kbd></li>
 <li><span>全体表示／100%</span><kbd>Z</kbd></li>
